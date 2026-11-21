@@ -78,6 +78,10 @@ function entryRelease(entry: Entry) {
   return parseSeriesTitle(name) ?? (!name.startsWith('[') ? parseSeriesTitle(`[Room] ${name}`) : null);
 }
 
+function followFilenameKey(release: SeriesRelease) {
+  return JSON.stringify([release.group, release.stem, release.season]);
+}
+
 function sameEntryEpisode(entry: SeriesRelease | null, release: SeriesRelease) {
   return !entry || (entry.episode === release.episode &&
     (entry.season === null || release.season === null || entry.season === release.season));
@@ -252,26 +256,56 @@ export class SeriesService {
       }
     }
     const room = this.engine.room(roomId), sources = new Map(room.sources.map(source => [source.id, source]));
-    const followed = new Set(this.engine.store.listSeries(roomId).map(follow => follow.malId));
+    const store = this.engine.store;
+    const followed = new Set(store.listSeries(roomId).map(follow => follow.malId));
+    const catalogById = new Map(catalog.map(show => [show.id, show]));
+    const boundEntries = new Map<string, Map<number, number>>();
+    const roomAliases = new Map<string, Set<number>>();
+    const entriesById = new Map(room.entries.map(entry => [entry.id, entry]));
+    for (const binding of store.listSeriesEpisodeEntries(roomId)) {
+      const entry = entriesById.get(binding.entryId);
+      if (!entry || !followed.has(binding.malId)) continue;
+      const shows = boundEntries.get(entry.id) ?? new Map<number, number>();
+      shows.set(binding.malId, binding.episode);
+      boundEntries.set(entry.id, shows);
+      const release = entryRelease(entry);
+      if (release) {
+        const key = followFilenameKey(release);
+        const ids = roomAliases.get(key) ?? new Set<number>();
+        ids.add(binding.malId);
+        roomAliases.set(key, ids);
+      }
+    }
     const rows = new Map<string, { entryId: string; label: string; episode: number; catalog: SeriesCatalog | null;
       status: 'ready' | 'followed' | 'review'; watchedAt: number }>();
     for (const entry of room.entries) {
       if (entry.watchedAt === null) continue;
       const release = entryRelease(entry);
-      if (!release) continue;
-      const shows = new Set(matchKeys(release.stem).flatMap(key => [...aliases.get(key) ?? []]).filter(show => {
-        const number = seasonTitle(show.title).number;
-        return release.season === null || (number ?? 1) === release.season;
-      }));
-      const match = shows.size === 1 ? [...shows][0]! : null;
-      const key = match ? String(match.id) : `${release.stem}:${release.season ?? ''}`;
+      const bound = boundEntries.get(entry.id);
+      const shows = new Set(bound?.keys());
+      if (!shows.size && release) {
+        // Reuse a known filename only within the same release group and season.
+        for (const id of roomAliases.get(followFilenameKey(release)) ?? []) shows.add(id);
+        for (const alias of matchKeys(release.stem)) {
+          for (const show of aliases.get(alias) ?? []) {
+            const number = seasonTitle(show.title).number;
+            if (release.season === null || (number ?? 1) === release.season) shows.add(show.id);
+          }
+        }
+      }
+      const malId = shows.size === 1 ? [...shows][0] : undefined;
+      const match = malId === undefined ? null : catalogById.get(malId) ?? null;
+      if (malId !== undefined && !match) continue;
+      const episode = release?.episode ?? (malId === undefined ? undefined : bound?.get(malId));
+      if (episode === undefined) continue;
+      const key = match ? String(match.id) : `${release?.stem ?? entry.id}:${release?.season ?? ''}`;
       const previous = rows.get(key);
-      if (previous && (previous.episode > release.episode ||
-          (previous.episode === release.episode && previous.watchedAt >= entry.watchedAt))) continue;
+      if (previous && (previous.episode > episode ||
+          (previous.episode === episode && previous.watchedAt >= entry.watchedAt))) continue;
       const identity = sources.get(entry.sourceId)?.identity ?? '';
       const status = match && followed.has(match.id) ? 'followed'
-        : match && /^bt:[a-f0-9]{40}$/i.test(identity) && release.episode <= (match.episodeCount ?? Infinity) ? 'ready' : 'review';
-      rows.set(key, { entryId: entry.id, label: entry.label, episode: release.episode, catalog: match, status,
+        : match && /^bt:[a-f0-9]{40}$/i.test(identity) && episode <= (match.episodeCount ?? Infinity) ? 'ready' : 'review';
+      rows.set(key, { entryId: entry.id, label: entry.label, episode, catalog: match, status,
         watchedAt: entry.watchedAt });
     }
     const ordered = [...rows.values()].sort((a, b) => b.watchedAt - a.watchedAt);

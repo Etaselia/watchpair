@@ -190,6 +190,15 @@ export class Store {
     return row ? JSON.parse(String(row.data)) as SeriesEpisode : null;
   }
 
+  listSeriesEpisodeEntries(roomId: string) {
+    return this.db.prepare(`
+      SELECT s.mal_id, s.episode, e.id AS entry_id
+      FROM series_episodes s JOIN entries e
+        ON e.room_id=s.room_id AND e.id=json_extract(s.data,'$.entryId')
+      WHERE s.room_id=?
+    `).all(roomId).map(row => ({ malId: Number(row.mal_id), episode: Number(row.episode), entryId: String(row.entry_id) }));
+  }
+
   getSeriesMetadata(hash: string, now: number): Buffer | null {
     const row = this.db.prepare('SELECT metadata FROM series_metadata WHERE info_hash=? AND verified_at>?')
       .get(hash, now - SERIES_METADATA_RETENTION);

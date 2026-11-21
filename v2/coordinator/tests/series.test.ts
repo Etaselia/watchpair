@@ -403,6 +403,65 @@ test('season review picks the latest watched episode and follows its exact scene
   assert.equal(linked.json().item.expectedAirAt, air + 7 * 24 * 60 * 60_000);
 });
 
+test('season review recognizes a followed release by its room episode and learns its short filename', async t => {
+  const f = await fixture(t);
+  const catalog = { ...f.provider.entry, id: 53913, title: 'Tensei shitara Ken deshita II',
+    alternativeTitles: ['Reincarnated as a Sword Season 2'] };
+  f.provider.entry = { ...catalog, alternativeTitles: [...catalog.alternativeTitles, 'TenKen'] };
+  f.provider.season = async () => [catalog];
+  const seed = f.provider.put(208, '[Judas] Tensei shitara Ken deshita (Reincarnated as a Sword) - S02E08 (1080p)',
+    start, 'Judas', '[Judas] TenKen - S02E08.mkv');
+  const { room, engine } = f;
+  const command = (payload: object) => engine.command(room.roomId, room.memberId, { operationId: randomUUID(),
+    queueRevision: engine.snapshot(room.roomId).queueRevision, command: payload });
+  const mark = (id: string) => command({ type: 'history.mark', ids: [id], watched: true });
+  const addWatched = (record: ReturnType<typeof release>, titles?: string[]) => {
+    const { source, file } = verifySeriesMetainfo(record.bytes, record.listing, titles);
+    command({ type: 'queue.add', source, files: [file] });
+    const entry = engine.snapshot(room.roomId).entries.at(-1)!;
+    mark(entry.id);
+    return entry.id;
+  };
+  const review = async () => {
+    const response = await f.app.inject({ url: `${f.path}/series/season?year=2026&season=fall`, headers: auth(room.token) });
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json().items;
+  };
+
+  const anchorId = addWatched(seed, f.provider.entry.alternativeTitles);
+  assert.equal((await review())[0].status, 'review');
+  const preview = await f.app.inject({ method: 'POST', url: `${f.path}/series/preview`, headers: auth(room.token),
+    payload: { input: 'https://nyaa.si/view/208', entryId: anchorId, malId: f.provider.entry.id } });
+  assert.equal(preview.statusCode, 200, preview.body);
+  const applied = await f.app.inject({ method: 'POST', url: `${f.path}/series`, headers: auth(room.token),
+    payload: { draftId: preview.json().draft.id } });
+  assert.equal(applied.statusCode, 200, applied.body);
+  assert.equal(f.store.getSeriesEpisode(room.roomId, f.provider.entry.id, 8)?.entryId, anchorId);
+  const calls = { searches: f.provider.searches.length, torrents: f.provider.metadataCalls.length };
+
+  const anchored = await review();
+  assert.equal(anchored.length, 1);
+  assert.equal(anchored[0].status, 'followed');
+  assert.equal(anchored[0].catalog.id, f.provider.entry.id);
+  assert.equal(anchored[0].entryId, anchorId);
+
+  const latestId = addWatched(f.provider.put(209, '[Judas] TenKen - S02E09 (1080p)'));
+  const otherGroupId = addWatched(f.provider.put(210, '[Other] TenKen - S02E10 (1080p)'));
+  const otherSeasonId = addWatched(f.provider.put(211, '[Judas] TenKen - S01E11 (1080p)'));
+  const rows = await review();
+  assert.deepEqual(rows.filter((row: { status: string }) => row.status === 'followed')
+    .map((row: { entryId: string; episode: number }) => [row.entryId, row.episode]), [[latestId, 9]]);
+  const statuses = new Map(rows.map((row: { entryId: string; status: string }) => [row.entryId, row.status]));
+  assert.equal(statuses.get(otherGroupId), 'review');
+  assert.equal(statuses.get(otherSeasonId), 'review');
+
+  f.provider.season = async () => [catalog, { ...catalog, id: 53914, title: 'TenKen II', alternativeTitles: [] }];
+  const ambiguous = await review();
+  assert.equal(ambiguous.find((row: { entryId: string }) => row.entryId === anchorId).status, 'followed');
+  assert.equal(ambiguous.find((row: { entryId: string }) => row.entryId === latestId).status, 'review');
+  assert.deepEqual({ searches: f.provider.searches.length, torrents: f.provider.metadataCalls.length }, calls);
+});
+
 test('one click saves a pending follow even when metadata is down, and the VPS retries without a desktop', async t => {
   const f = await fixture(t);
   f.provider.beforeMetadata = async () => { throw new SeriesProviderError('Gateway timeout', 504); };
