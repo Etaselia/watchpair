@@ -194,10 +194,20 @@ private slots:
       for (const auto &file : source->files())
         if (!wp::TransferEngine::extra(file.path)) {
           episodes.append(file.index);
-          QCOMPARE(source->selected(file.index), downloads);
         } else
           QVERIFY(!source->selected(file.index));
       QCOMPARE(episodes.size(), 2);
+      // The room snapshot and native transfer state can settle on different
+      // event-loop turns. Assert both priorities before checking download progress.
+      for (const auto index : episodes) {
+        const auto transferStatus = [&] {
+          const auto view = app.transfers.view(transfer);
+          return QStringLiteral("Transfer state %1, reason %2, error %3")
+              .arg(view.state, view.reason, view.error);
+        };
+        QTRY_VERIFY2_WITH_TIMEOUT(source->selected(index) == downloads,
+                                 qPrintable(transferStatus()), 5000);
+      }
       if (downloads)
         QTRY_VERIFY_WITH_TIMEOUT(app.transfers.view(transfer).downloaded > 0, 10000);
       else {
