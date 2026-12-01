@@ -54,6 +54,77 @@ struct Device {
 class RoomMediaTests final : public QObject {
   Q_OBJECT
 private slots:
+  void followedEpisodeGetsVerifiedMetadataAndApprovalWithoutNyaa() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    wp::test::Coordinator server;
+    server.start(tmp.path() + QStringLiteral("/server.sqlite"), true, true);
+    Device host(tmp.path() + QStringLiteral("/host"));
+    QSignalSpy entered(&host.rooms, &wp::RoomClient::entered), failures(host.media.get(), &wp::RoomMedia::error);
+    QSignalSpy mediaTrace(host.media.get(), &wp::RoomMedia::trace), originTrace(&host.resolver, &wp::SourceResolver::trace);
+    QSignalSpy coordinatorTrace(&host.rooms, &wp::RoomClient::trace);
+    host.rooms.create(server.url(), QStringLiteral("Series room"), QStringLiteral("Host"));
+    QTRY_COMPARE_WITH_TIMEOUT(entered.size(), 1, 5000);
+    const auto room = entered.first()[1].toString();
+    QTRY_VERIFY_WITH_TIMEOUT(host.rooms.connected(room), 5000);
+    QJsonObject draft, follow;
+    QString error;
+    host.rooms.previewSeriesFollow(
+        room, {{QStringLiteral("input"), QStringLiteral("https://nyaa.si/view/100")},
+               {QStringLiteral("malId"), 101}}, this,
+        [&](const QJsonObject &result, const QString &problem) {
+          error = problem;
+          draft = result.value(QStringLiteral("draft")).toObject();
+        });
+    QTRY_VERIFY_WITH_TIMEOUT(!draft.isEmpty() || !error.isEmpty(), 7000);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    host.rooms.createSeriesFollow(room, {{QStringLiteral("draftId"), draft.value(QStringLiteral("id"))}}, this,
+                                  [&](const QJsonObject &result, const QString &problem) {
+                                    error = problem;
+                                    follow = result.value(QStringLiteral("item")).toObject();
+                                  });
+    QTRY_VERIFY_WITH_TIMEOUT(!follow.isEmpty() || !error.isEmpty(), 7000);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QTRY_COMPARE_WITH_TIMEOUT(host.transfers.transfers().size(), 1, 7000);
+    const auto transfer = host.transfers.transfers().first().id;
+    QTRY_VERIFY_WITH_TIMEOUT(host.transfers.source(transfer) && !host.transfers.source(transfer)->files().isEmpty(), 5000);
+    QVERIFY(!host.transfers.source(transfer)->selected(0));
+    const auto episode = host.rooms.room(room).value(QStringLiteral("entries")).toArray().first().toObject();
+    host.media->approve(room, episode.value(QStringLiteral("sourceId")).toString(),
+                        {episode.value(QStringLiteral("mediaId")).toString()});
+    QTRY_VERIFY_WITH_TIMEOUT(host.transfers.source(transfer)->selected(0), 5000);
+    QCOMPARE(failures.size(), 0);
+    QCOMPARE(originTrace.size(), 0);
+    QString operation;
+    for (const auto &event : mediaTrace)
+      if (event[0].toString() == QStringLiteral("ROOM_TORRENT_ATTACHED"))
+        operation = event[1].toString();
+    QVERIFY(!operation.isEmpty());
+    QVERIFY(std::any_of(coordinatorTrace.begin(), coordinatorTrace.end(), [&](const auto &event) {
+      const auto fields = event[2].toJsonObject();
+      return event[1].toString() == operation && fields.value(QStringLiteral("httpStatus")).toInt() == 200 &&
+             !fields.value(QStringLiteral("requestId")).toString().isEmpty();
+    }));
+    QJsonObject checked;
+    host.rooms.seriesFollowAction(room, follow.value(QStringLiteral("id")).toString(),
+                                  {{QStringLiteral("action"), QStringLiteral("check")},
+                                   {QStringLiteral("revision"), follow.value(QStringLiteral("revision"))}}, this,
+                                  [&](const QJsonObject &result, const QString &problem) {
+                                    error = problem;
+                                    checked = result.value(QStringLiteral("item")).toObject();
+                                  });
+    QTRY_VERIFY_WITH_TIMEOUT(!checked.isEmpty() || !error.isEmpty(), 7000);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QVERIFY(server.checkSeries());
+    QTRY_COMPARE_WITH_TIMEOUT(host.transfers.transfers().size(), 2, 7000);
+    const auto scheduled = host.rooms.room(room).value(QStringLiteral("entries")).toArray().last().toObject();
+    host.media->approve(room, scheduled.value(QStringLiteral("sourceId")).toString(),
+                        {scheduled.value(QStringLiteral("mediaId")).toString()});
+    QCOMPARE(originTrace.size(), 0);
+    if (wp::tracingEnabled())
+      QVERIFY(server.flushTraces());
+  }
+
   void packSelectionUsesOriginalIndexesAndReusesExactLocalCopy() {
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
@@ -217,6 +288,8 @@ int main(int argc, char **argv) {
   QCoreApplication app(argc, argv);
   wp::configureNativeRuntime();
   RoomMediaTests tests;
-  return QTest::qExec(&tests, argc, argv);
+  const auto status = QTest::qExec(&tests, argc, argv);
+  wp::shutdownTracing();
+  return status;
 }
 #include "room_media_tests.moc"

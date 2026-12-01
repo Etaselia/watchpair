@@ -1,4 +1,5 @@
 #include "source_resolver.h"
+#include "tracing.h"
 #include "transfer_engine.h"
 #include <QCryptographicHash>
 #include <QDir>
@@ -21,18 +22,24 @@ SourceResolver::~SourceResolver() {
     control->cancelled.store(true);
   pool_.waitForDone();
 }
-QString SourceResolver::cacheTorrent(const QByteArray &data) {
+QString SourceResolver::cacheTorrent(const QByteArray &data, const QString &expectedIdentity) {
   if (data.isEmpty() || data.size() > 16 * 1024 * 1024)
     throw AppError(QStringLiteral("TORRENT_SIZE"),
                    QStringLiteral("Torrent metadata is empty or exceeds 16 MiB."));
+  QString identity;
   try {
     libtorrent::torrent_info check(libtorrent::span<const char>(data.constData(), data.size()),
                                    libtorrent::from_span);
+    const auto hashes = check.info_hashes();
+    if (hashes.has_v1())
+      identity = QStringLiteral("bt:") + QString::fromLatin1(QByteArray(hashes.v1.data(), 20).toHex());
   } catch (...) {
     throw AppError(QStringLiteral("TORRENT_INVALID"),
                    QStringLiteral("The link did not return a valid torrent. Download its .torrent file and "
                                   "add that file instead."));
   }
+  if (!expectedIdentity.isEmpty() && expectedIdentity != identity)
+    throw AppError(QStringLiteral("TORRENT_IDENTITY"), QStringLiteral("Torrent metadata does not match the room source."));
   const auto root = store_.profile() + QStringLiteral("/metadata");
   if (!QDir().mkpath(root))
     throw AppError(QStringLiteral("STORAGE_ACCESS"), QStringLiteral("Cannot create the metadata cache."));
@@ -44,11 +51,14 @@ QString SourceResolver::cacheTorrent(const QByteArray &data) {
     throw AppError(QStringLiteral("STORAGE_ACCESS"), QStringLiteral("Cannot save torrent metadata."));
   return path;
 }
-QString SourceResolver::resolve(const QString &input, bool automatic) {
-  const auto op = QUuid::createUuid().toString(QUuid::WithoutBraces), text = input.trimmed();
+QString SourceResolver::resolve(const QString &input, bool automatic, QString op, const QString &expectedIdentity,
+                                const QByteArray &traceparent) {
+  if (op.isEmpty())
+    op = QUuid::createUuid().toString(QUuid::WithoutBraces);
+  const auto text = input.trimmed();
   // Defer local completions as well so callers can register the operation ID
   // before any result arrives.
-  QTimer::singleShot(0, this, [this, op, text, automatic] {
+  QTimer::singleShot(0, this, [this, op, text, automatic, expectedIdentity, traceparent] {
     if (cancelled_.remove(op))
       return;
     try {
@@ -95,15 +105,16 @@ QString SourceResolver::resolve(const QString &input, bool automatic) {
            url.host().compare(QStringLiteral("www.nyaa.si"), Qt::CaseInsensitive) == 0) &&
           QRegularExpression(QStringLiteral("^/view/[0-9]+/?$")).match(url.path()).hasMatch()) {
         const auto number = url.path().split(QLatin1Char('/'), Qt::SkipEmptyParts).value(1);
-        fetchTorrent(op, QUrl(QStringLiteral("https://nyaa.si/download/%1.torrent").arg(number)), automatic);
+        fetch(op, QUrl(QStringLiteral("https://nyaa.si/download/%1.torrent").arg(number)), false, automatic,
+              expectedIdentity, traceparent);
         return;
       }
       if (url.path().endsWith(QStringLiteral(".torrent"), Qt::CaseInsensitive)) {
-        fetchTorrent(op, url, automatic);
+        fetch(op, url, false, automatic, expectedIdentity, traceparent);
         return;
       }
       if (TransferEngine::video(url.path())) {
-        probeMedia(op, url, automatic);
+        fetch(op, url, true, automatic, {}, traceparent);
         return;
       }
       throw AppError(QStringLiteral("SOURCE_PAGE"),
@@ -119,15 +130,9 @@ QString SourceResolver::resolve(const QString &input, bool automatic) {
   });
   return op;
 }
-void SourceResolver::fetchTorrent(const QString &op, const QUrl &url, bool automatic) {
-  emit progress(op, QStringLiteral("Retrieving torrent metadata…"));
-  fetch(op, url, false, automatic);
-}
-void SourceResolver::probeMedia(const QString &op, const QUrl &url, bool automatic) {
-  emit progress(op, QStringLiteral("Checking media URL…"));
-  fetch(op, url, true, automatic);
-}
-void SourceResolver::fetch(const QString &op, const QUrl &url, bool head, bool automatic) {
+void SourceResolver::fetch(const QString &op, const QUrl &url, bool head, bool automatic,
+                           const QString &expectedIdentity, const QByteArray &traceparent) {
+  emit progress(op, head ? QStringLiteral("Checking media URL…") : QStringLiteral("Retrieving torrent metadata…"));
   const auto config = store_.setting(QStringLiteral("transfer")).toObject();
   if (config.value(QStringLiteral("offline")).toBool()) {
     emit failed(op, QStringLiteral("OFFLINE"),
@@ -146,13 +151,46 @@ void SourceResolver::fetch(const QString &op, const QUrl &url, bool head, bool a
   pending_.insert(op, options.control);
   emit networkActivity(pending_.size());
   auto *watcher = new QFutureWatcher<HttpResult>(this);
-  connect(watcher, &QFutureWatcher<HttpResult>::finished, this, [this, watcher, op, url, head] {
+  const bool nyaa = url.host() == QStringLiteral("nyaa.si") || url.host() == QStringLiteral("www.nyaa.si");
+  const auto span = TraceSpan::start(head ? "desktop.source.probe" : "desktop.torrent.origin", true, traceparent);
+  const auto service = nyaa ? QStringLiteral("nyaa") : QStringLiteral("origin");
+  span.attribute("watchpair.network.route", service);
+  span.attribute("watchpair.network.bound", !options.bindAddress.isEmpty());
+  span.attribute("watchpair.network.proxy", !options.proxyHost.isEmpty());
+  auto route = span.diagnosticFields();
+  route.insert(QStringLiteral("route"), service);
+  route.insert(QStringLiteral("automatic"), automatic);
+  route.insert(QStringLiteral("bound"), !options.bindAddress.isEmpty());
+  route.insert(QStringLiteral("proxy"), !options.proxyHost.isEmpty());
+  emit trace(QStringLiteral("SOURCE_HTTP_START"), op, route);
+  connect(watcher, &QFutureWatcher<HttpResult>::finished, this, [this, watcher, op, url, head, route, expectedIdentity, span] {
     pending_.remove(op);
     emit networkActivity(pending_.size());
     cancelled_.remove(op);
     watcher->deleteLater();
     try {
       const auto result = watcher->result();
+      if (result.status)
+        span.attribute("http.response.status_code", result.status);
+      span.attribute("watchpair.curl.code", result.curlCode);
+      span.attribute("watchpair.tls.verify_code", result.tlsVerifyCode);
+      span.attribute("watchpair.network.dns_ms", result.dnsMs);
+      span.attribute("watchpair.network.connect_ms", result.connectMs);
+      span.attribute("watchpair.network.tls_ms", result.tlsMs);
+      if (result.cancelled || !result.error.isEmpty())
+        span.error(result.cancelled ? "cancelled" : result.tlsVerifyCode ? "tls_certificate" :
+                   result.status >= 400 ? "http_response" : "network_error");
+      span.end();
+      auto fields = route;
+      fields.insert(QStringLiteral("httpStatus"), result.status);
+      fields.insert(QStringLiteral("curlCode"), result.curlCode);
+      fields.insert(QStringLiteral("tlsVerifyCode"), result.tlsVerifyCode);
+      fields.insert(QStringLiteral("elapsedMs"), result.elapsedMs);
+      fields.insert(QStringLiteral("dnsMs"), result.dnsMs);
+      fields.insert(QStringLiteral("connectMs"), result.connectMs);
+      fields.insert(QStringLiteral("tlsMs"), result.tlsMs);
+      emit trace(result.cancelled ? QStringLiteral("SOURCE_HTTP_CANCELLED") : QStringLiteral("SOURCE_HTTP_RESULT"), op,
+                 fields);
       if (result.cancelled) {
         emit failed(op, QStringLiteral("CANCELLED"), QStringLiteral("Source resolution cancelled."));
         return;
@@ -164,7 +202,7 @@ void SourceResolver::fetch(const QString &op, const QUrl &url, bool head, bool a
       if (head)
         emit resolved({op, QStringLiteral("direct"), url.toString(), {}, QFileInfo(url.path()).fileName()});
       else {
-        const auto path = cacheTorrent(result.body);
+        const auto path = cacheTorrent(result.body, expectedIdentity);
         emit resolved(
             {op, QStringLiteral("torrent"), url.toString(), path, QFileInfo(url.path()).completeBaseName()});
       }

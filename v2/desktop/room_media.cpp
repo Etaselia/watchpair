@@ -1,4 +1,5 @@
 #include "room_media.h"
+#include "diagnostic_log.h"
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
@@ -32,6 +33,12 @@ QString label(QString text) {
   text = text.trimmed().left(300);
   return text.isEmpty() ? QStringLiteral("Media") : text;
 }
+QJsonObject torrentTrace(const QString &room, const QString &source, const TraceSpan &span = {}) {
+  auto fields = span.diagnosticFields();
+  fields.insert(QStringLiteral("roomRef"), diagnosticRef(room));
+  fields.insert(QStringLiteral("sourceRef"), diagnosticRef(source));
+  return fields;
+}
 } // namespace
 RoomMedia::RoomMedia(LocalStore &store, RoomClient &rooms, TransferEngine &transfers,
                      SourceResolver &resolver, LibraryService &library, DirectDownloads &direct,
@@ -44,7 +51,13 @@ RoomMedia::RoomMedia(LocalStore &store, RoomClient &rooms, TransferEngine &trans
             if (!resolving_.contains(op))
               return;
             const auto work = resolving_.take(op);
+            const auto span = acquisitionTraces_.take(op);
+            span.error("source_resolution");
+            span.end();
             sourceRequests_.remove(work.value(QStringLiteral("binding")).toString());
+            if (!work.value(QStringLiteral("binding")).toString().isEmpty())
+              emit trace(code, op, torrentTrace(work.value(QStringLiteral("room")).toString(),
+                                               work.value(QStringLiteral("source")).toString(), span));
             emit error(work.value(QStringLiteral("room")).toString(), code, message);
           });
   connect(&rooms_, &RoomClient::queueChanged, this, &RoomMedia::reconcile);
@@ -56,6 +69,7 @@ RoomMedia::RoomMedia(LocalStore &store, RoomClient &rooms, TransferEngine &trans
   connect(
       &transfers_, &TransferEngine::manifestReady, this,
       [this](const QString &id) {
+        emit trace(QStringLiteral("TORRENT_MANIFEST_READY"), {}, {{QStringLiteral("transferRef"), diagnosticRef(id)}});
         identityCache_.clear();
         QHash<int, TorrentFile> files;
         if (auto *source = transfers_.source(id))
@@ -291,6 +305,7 @@ void RoomMedia::resolved(const ResolvedSource &source) {
   if (!resolving_.contains(source.operationId))
     return;
   auto work = resolving_.take(source.operationId);
+  const auto acquisitionSpan = acquisitionTraces_.take(source.operationId);
   const auto room = work.value(QStringLiteral("room")).toString(),
              key = work.value(QStringLiteral("binding")).toString();
   if (!key.isEmpty()) {
@@ -305,8 +320,10 @@ void RoomMedia::resolved(const ResolvedSource &source) {
   }
   try {
     if (source.kind == QStringLiteral("torrent")) {
+      const auto install = TraceSpan::start("desktop.torrent.attach", false, acquisitionSpan.traceparent());
       const auto id = transfers_.add(source.localPath.isEmpty() ? source.uri : source.localPath,
                                      work.value(QStringLiteral("root")).toString());
+      install.end();
       work.insert(QStringLiteral("kind"), source.kind);
       work.insert(QStringLiteral("transfer"), id);
       if (key.isEmpty()) {
@@ -319,11 +336,15 @@ void RoomMedia::resolved(const ResolvedSource &source) {
              {QStringLiteral("policy"), work.value(QStringLiteral("initialPolicy"))}});
         emit prepared(work);
       } else {
-        store_.put(QStringLiteral("room-source"), key,
-                   {{QStringLiteral("room"), room},
-                    {QStringLiteral("source"), work.value(QStringLiteral("source"))},
-                    {QStringLiteral("kind"), source.kind},
-                    {QStringLiteral("transfer"), id}});
+        auto fields = torrentTrace(room, work.value(QStringLiteral("source")).toString(), acquisitionSpan);
+        fields.insert(QStringLiteral("transferRef"), diagnosticRef(id));
+        QJsonObject binding{{QStringLiteral("room"), room}, {QStringLiteral("source"), work.value(QStringLiteral("source"))},
+                            {QStringLiteral("kind"), source.kind}, {QStringLiteral("transfer"), id}};
+        if (const auto context = acquisitionSpan.traceparent(); !context.isEmpty())
+          binding.insert(QStringLiteral("traceparent"), QString::fromLatin1(context));
+        store_.put(QStringLiteral("room-source"), key, binding);
+        acquisitionSpan.end();
+        emit trace(QStringLiteral("ROOM_TORRENT_ATTACHED"), source.operationId, fields);
         sourceRequests_.remove(key);
         reconcile(room);
       }
@@ -342,6 +363,10 @@ void RoomMedia::resolved(const ResolvedSource &source) {
       emit prepared(work);
     }
   } catch (const AppError &e) {
+    acquisitionSpan.error("transfer_attach");
+    acquisitionSpan.end();
+    if (!key.isEmpty())
+      emit trace(e.code(), source.operationId, torrentTrace(room, work.value(QStringLiteral("source")).toString()));
     emit error(room, e.code(), e.message());
   }
   sourceRequests_.remove(key);
@@ -619,6 +644,9 @@ void RoomMedia::setPolicy(const QString &room, const QString &value) {
 }
 void RoomMedia::approve(const QString &room, const QString &source, const QStringList &ids) {
   const auto key = bindingKey(room, source);
+  const auto link = store_.get(QStringLiteral("room-source"), key).value(QStringLiteral("traceparent")).toString().toLatin1();
+  const auto span = TraceSpan::start("desktop.download.approve", false, {}, link);
+  span.attribute("watchpair.approved.count", ids.size());
   auto row = store_.get(QStringLiteral("source-policy"), key);
   QSet<QString> approved;
   for (auto id : row.value(QStringLiteral("approved")).toArray())
@@ -643,7 +671,11 @@ void RoomMedia::approve(const QString &room, const QString &source, const QStrin
       store_.put(QStringLiteral("room-source"), key, local);
     }
   });
+  auto fields = torrentTrace(room, source, span);
+  fields.insert(QStringLiteral("selected"), ids.size());
+  emit trace(QStringLiteral("ROOM_DOWNLOAD_APPROVED"), {}, fields);
   reconcile(room);
+  span.end();
 }
 void RoomMedia::refuse(const QString &room, const QString &source) {
   const auto key = bindingKey(room, source);
@@ -678,12 +710,46 @@ void RoomMedia::ensureSource(const QString &room, const QJsonObject &source) {
   if (previous.value(QStringLiteral("removed")).toBool() || transfers_.source(id) ||
       sourceRequests_.contains(key))
     return;
-  const auto op = resolver_.resolve(source.value(QStringLiteral("uri")).toString(), true);
+  const auto uri = source.value(QStringLiteral("uri")).toString();
+  const auto op = QUuid::createUuid().toString(QUuid::WithoutBraces);
+  const auto span = TraceSpan::start("desktop.torrent.acquire");
+  span.attribute("watchpair.source.ref", diagnosticRef(sourceId));
+  acquisitionTraces_.insert(op, span);
   sourceRequests_.insert(key);
   resolving_.insert(op, {{QStringLiteral("operation"), op},
                          {QStringLiteral("room"), room},
                          {QStringLiteral("source"), sourceId},
                          {QStringLiteral("binding"), key}});
+  const auto fields = torrentTrace(room, sourceId, span);
+  emit trace(QStringLiteral("ROOM_TORRENT_RESOLVE"), op, fields);
+  static const QRegularExpression v1(QStringLiteral("^bt:[a-f0-9]{40}$"));
+  static const QRegularExpression seriesUrl(QStringLiteral("^https://nyaa\\.si/download/[0-9]+\\.torrent$"));
+  if (sourceId != source.value(QStringLiteral("identity")).toString() || !v1.match(sourceId).hasMatch() ||
+      !seriesUrl.match(uri).hasMatch() ||
+      store_.setting(QStringLiteral("transfer")).toObject().value(QStringLiteral("offline")).toBool()) {
+    resolver_.resolve(uri, true, op, {}, span.traceparent());
+    return;
+  }
+  rooms_.loadTorrentMetadata(room, sourceId.mid(3), op, this, [this, op, uri, sourceId, fields, span](const QByteArray &data) {
+    if (!resolving_.contains(op))
+      return;
+    if (!data.isEmpty()) {
+      const auto verify = TraceSpan::start("desktop.torrent.verify_hash", false, span.traceparent());
+      try {
+        const auto path = resolver_.cacheTorrent(data, sourceId);
+        verify.end();
+        emit trace(QStringLiteral("ROOM_TORRENT_CACHE_HIT"), op, fields);
+        resolved({op, QStringLiteral("torrent"), uri, path, {}});
+        return;
+      } catch (const AppError &e) {
+        verify.error("torrent_metainfo");
+        verify.end();
+        emit trace(e.code(), op, fields);
+      }
+    }
+    emit trace(QStringLiteral("ROOM_TORRENT_ORIGIN_FALLBACK"), op, fields);
+    resolver_.resolve(uri, true, op, sourceId, span.traceparent());
+  }, span.traceparent());
 }
 bool RoomMedia::validTorrentFile(const QString &transfer, const QJsonObject &source,
                                  const QJsonObject &entry) const {
@@ -720,6 +786,7 @@ void RoomMedia::reconcile(const QString &room) {
       if (validSources.contains(source))
         continue;
       const auto key = bindingKey(room, source);
+      tracedDemand_.remove(key);
       transfers_.removeDemand(key);
       direct_.removeDemand(key);
       store_.remove(QStringLiteral("room-source"), key);
@@ -759,6 +826,16 @@ void RoomMedia::reconcile(const QString &room) {
               selected.append(entry.value(QStringLiteral("fileIndex")).toInt());
           }
         transfers_.setDemand(key, transfer, selected, effective, true);
+        if (tracedDemand_.value(key, -1) != selected.size()) {
+          tracedDemand_.insert(key, selected.size());
+          const auto link = local.value(QStringLiteral("traceparent")).toString().toLatin1();
+          const auto span = TraceSpan::start("desktop.torrent.select_files", false, {}, link);
+          span.attribute("watchpair.selected.count", selected.size());
+          auto fields = torrentTrace(room, sourceId, span);
+          fields.insert(QStringLiteral("transferRef"), diagnosticRef(transfer));
+          fields.insert(QStringLiteral("selected"), selected.size());
+          emit trace(QStringLiteral("ROOM_TORRENT_DEMAND"), {}, fields);
+        }
         const auto progress = transfers_.fileProgress(transfer);
         for (const auto &entry : entries.value(sourceId)) {
           const int index = entry.value(QStringLiteral("fileIndex")).toInt(-1);
@@ -1103,6 +1180,7 @@ void RoomMedia::resumePublications() {
   }
 }
 void RoomMedia::forgetRoom(const QString &room) {
+  tracedDemand_.removeIf([&room](auto it) { return it.key().startsWith(room + QLatin1Char(':')); });
   for (auto it = torrentDefaults_.begin(); it != torrentDefaults_.end();)
     if (it.key().startsWith(room + QLatin1Char(':')))
       it = torrentDefaults_.erase(it);
@@ -1120,6 +1198,7 @@ void RoomMedia::forgetRoom(const QString &room) {
     if (resolving_.value(op).value(QStringLiteral("room")).toString() == room) {
       sourceRequests_.remove(resolving_.value(op).value(QStringLiteral("binding")).toString());
       resolving_.remove(op);
+      acquisitionTraces_.take(op).end();
       resolver_.cancel(op);
     }
   for (const auto &op : publishing_.keys())

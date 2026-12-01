@@ -336,6 +336,19 @@ HttpResult fetchHttp(const HttpOptions &options) {
   curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &request);
   curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
   const auto code = curl_easy_perform(curl.get());
+  request.result.curlCode = int(code);
+  long tlsVerifyCode = 0;
+  curl_easy_getinfo(curl.get(), CURLINFO_SSL_VERIFYRESULT, &tlsVerifyCode);
+  request.result.tlsVerifyCode = tlsVerifyCode;
+  const auto durationMs = [&curl](CURLINFO type) {
+    curl_off_t microseconds = 0;
+    curl_easy_getinfo(curl.get(), type, &microseconds);
+    return qint64(microseconds / 1000);
+  };
+  request.result.dnsMs = durationMs(CURLINFO_NAMELOOKUP_TIME_T);
+  request.result.connectMs = durationMs(CURLINFO_CONNECT_TIME_T);
+  request.result.tlsMs = durationMs(CURLINFO_APPCONNECT_TIME_T);
+  request.result.elapsedMs = durationMs(CURLINFO_TOTAL_TIME_T);
   long status = 0;
   curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
   request.result.status = int(status);
@@ -347,7 +360,9 @@ HttpResult fetchHttp(const HttpOptions &options) {
   if (request.output.isOpen() && !request.output.flush() && request.result.error.isEmpty())
     request.result.error = QStringLiteral("Could not commit download data to storage.");
   if (!request.result.cancelled && request.result.error.isEmpty()) {
-    if (code != CURLE_OK)
+    if (code == CURLE_PEER_FAILED_VERIFICATION)
+      request.result.error = QStringLiteral("The origin TLS certificate could not be verified.");
+    else if (code != CURLE_OK)
       request.result.error = QStringLiteral("HTTP transfer failed (%1). Check connectivity, the bound "
                                             "interface, proxy, and TLS certificate settings.")
                                  .arg(int(code));

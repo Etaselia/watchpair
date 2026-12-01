@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { SpanKind } from '@opentelemetry/api';
+import { inSpan } from './tracing.js';
 import { fileSchema, sourceSchema, type FileDescriptor, type Source } from './protocol.js';
 
 const MAL = 'https://api.myanimelist.net';
@@ -349,6 +351,36 @@ export function verifySeriesMetainfo(data: Buffer, listing: SeriesListing, catal
   return { source, file };
 }
 
+// Desktop fallback can submit a valid info dictionary alongside arbitrary
+// tracker and web-seed URLs. Only propagate Nyaa's published public trackers.
+const PUBLIC_SERIES_TRACKERS = new Set([
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://tracker.coppersurfer.tk:6969/announce',
+  'udp://exodus.desync.com:6969/announce',
+]);
+
+export function sharedSeriesMetadata(data: Buffer, hash: string): Buffer | null {
+  if (!data.length || data.length > MAX_SERIES_METADATA_BYTES) return null;
+  const reader = new TorrentReader(data);
+  let torrent: ReturnType<TorrentReader['read']>;
+  try { torrent = reader.read(); } catch { return null; }
+  if (!(torrent instanceof Map) || reader.offset !== data.length || !reader.infoBytes ||
+      createHash('sha1').update(reader.infoBytes).digest('hex') !== hash) return null;
+  const info = torrent.get('info');
+  if (!(info instanceof Map)) return null;
+  const tiers = torrent.get('announce-list');
+  const urls = [torrent.get('announce'), ...(Array.isArray(tiers) ? tiers.flat(1) : [])];
+  const trackers = [...new Set(urls.flatMap(value => Buffer.isBuffer(value) ? [value.toString('latin1')] : []))]
+    .filter(url => PUBLIC_SERIES_TRACKERS.has(url));
+  if (info.get('private') === 1 && !trackers.length) return null;
+  const encode = (value: string) => value.length + ':' + value;
+  const announce = trackers.length
+    ? '8:announce' + encode(trackers[0]!) + '13:announce-listl' + trackers.map(url => 'l' + encode(url) + 'e').join('') + 'e'
+    : '';
+  return Buffer.concat([Buffer.from('d' + announce + '4:info'), reader.infoBytes, Buffer.from('e')]);
+}
+
 function retryAfter(header: string | null, now: number) {
   if (!header) return undefined;
   const ms = /^[0-9]{1,10}$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now;
@@ -377,7 +409,17 @@ class Cache<T> {
   }
 }
 
-export function createSeriesProvider(clientId?: string, options: { fetch?: typeof fetch; now?: () => number } = {}): SeriesProvider {
+export type SeriesProviderTrace = {
+  provider: 'mal' | 'nyaa';
+  kind: 'catalog' | 'metadata' | 'listing' | 'search';
+  httpStatus: number;
+  outcome: 'received' | 'rejected' | 'timeout' | 'network_error';
+  elapsedMs: number;
+  sourceRef?: string;
+};
+
+export function createSeriesProvider(clientId?: string, options: { fetch?: typeof fetch; now?: () => number;
+  trace?: (event: SeriesProviderTrace) => void } = {}): SeriesProvider {
   const send = options.fetch ?? fetch, now = options.now ?? Date.now;
   const catalogs = new Cache<SeriesCatalog>(now, 12 * 60 * 60 * 1000);
   const seasons = new Cache<SeriesCatalog[]>(now, 12 * 60 * 60 * 1000, 8);
@@ -388,7 +430,7 @@ export function createSeriesProvider(clientId?: string, options: { fetch?: typeo
   const busyUntil = new Map<string, number>();
   let active = 0;
 
-  async function read(url: URL, accept: string): Promise<Buffer> {
+  async function read(url: URL, accept: string, sourceRef?: string): Promise<Buffer> {
     const mal = url.origin === MAL, unavailable = mal ? 'MyAnimeList' : 'Nyaa';
     if (!mal && url.origin !== NYAA) throw new SeriesProviderError('Invalid series provider.', 400);
     if (mal && (!clientId || !/^[A-Za-z0-9_-]{16,128}$/.test(clientId))) throw new SeriesProviderError('MyAnimeList catalog access is not configured.', 503);
@@ -396,37 +438,53 @@ export function createSeriesProvider(clientId?: string, options: { fetch?: typeo
     if (wait > 0) throw new SeriesProviderError(`${unavailable} requested a pause before checking again.`, 429, wait);
     if (active >= 4) throw new SeriesProviderError('Too many catalog requests are in progress.', 503, 5000);
     active++;
+    const started = performance.now();
+    let httpStatus = 0, outcome: SeriesProviderTrace['outcome'] = 'received';
     const signal = AbortSignal.timeout(10_000);
-    try {
-      const response = await send(url, { redirect: 'manual', signal,
-        headers: { Accept: accept, 'User-Agent': 'WatchPair/2 series follows', ...(mal ? { 'X-MAL-CLIENT-ID': clientId! } : {}) } });
-      if (!response.ok) {
-        void response.body?.cancel().catch(() => {});
-        const ms = retryAfter(response.headers.get('Retry-After'), now()) ?? (response.status === 429 ? 60_000 : undefined);
-        if (ms !== undefined && (response.status === 429 || response.status === 503)) busyUntil.set(url.origin, now() + ms);
-        const status = response.status >= 400 ? response.status : 502;
-        throw new SeriesProviderError(`${unavailable} returned HTTP ${response.status}.`, status, ms);
-      }
-      if (!response.body) throw new SeriesProviderError(`${unavailable} returned an empty response.`);
-      const reader = response.body.getReader();
-      const chunks: Buffer[] = [];
-      let size = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.length;
-        if (size > MAX_SERIES_METADATA_BYTES) {
-          void reader.cancel().catch(() => {});
-          throw new SeriesProviderError(`${unavailable} returned an oversized response.`);
+    const kind = mal ? 'catalog' : url.pathname.startsWith('/download/') ? 'metadata'
+      : url.pathname.startsWith('/view/') ? 'listing' : 'search';
+    const provider = mal ? 'mal' : 'nyaa';
+    return inSpan('series.origin.request', async span => {
+      try {
+        const response = await send(url, { redirect: 'manual', signal,
+          headers: { Accept: accept, 'User-Agent': 'WatchPair/2 series follows', ...(mal ? { 'X-MAL-CLIENT-ID': clientId! } : {}) } });
+        httpStatus = response.status;
+        if (!response.ok) {
+          void response.body?.cancel().catch(() => {});
+          const ms = retryAfter(response.headers.get('Retry-After'), now()) ?? (response.status === 429 ? 60_000 : undefined);
+          if (ms !== undefined && (response.status === 429 || response.status === 503)) busyUntil.set(url.origin, now() + ms);
+          const status = response.status >= 400 ? response.status : 502;
+          throw new SeriesProviderError(`${unavailable} returned HTTP ${response.status}.`, status, ms);
         }
-        chunks.push(Buffer.from(value));
+        if (!response.body) throw new SeriesProviderError(`${unavailable} returned an empty response.`);
+        const reader = response.body.getReader();
+        const chunks: Buffer[] = [];
+        let size = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.length;
+          if (size > MAX_SERIES_METADATA_BYTES) {
+            void reader.cancel().catch(() => {});
+            throw new SeriesProviderError(`${unavailable} returned an oversized response.`);
+          }
+          chunks.push(Buffer.from(value));
+        }
+        return Buffer.concat(chunks, size);
+      } catch (error) {
+        outcome = error instanceof SeriesProviderError ? 'rejected' : signal.aborted ? 'timeout' : 'network_error';
+        if (error instanceof SeriesProviderError) throw error;
+        if (signal.aborted) throw new SeriesProviderError(`${unavailable} did not respond in time. Try again shortly.`, 504);
+        throw new SeriesProviderError(`${unavailable} could not be reached.`);
+      } finally {
+        active--;
+        if (httpStatus) span.setAttribute('http.response.status_code', httpStatus);
+        if (outcome !== 'received') span.setAttribute('error.type', httpStatus >= 400 ? String(httpStatus) : outcome);
+        options.trace?.({ provider, kind, httpStatus, outcome, sourceRef,
+          elapsedMs: Math.round(performance.now() - started) });
       }
-      return Buffer.concat(chunks, size);
-    } catch (error) {
-      if (error instanceof SeriesProviderError) throw error;
-      if (signal.aborted) throw new SeriesProviderError(`${unavailable} did not respond in time. Try again shortly.`, 504);
-      throw new SeriesProviderError(`${unavailable} could not be reached.`);
-    } finally { active--; }
+    }, { kind: SpanKind.CLIENT, attributes: { 'watchpair.provider': provider, 'watchpair.lookup.kind': kind,
+      'watchpair.source.ref': sourceRef } });
   }
 
   async function readText(url: URL, accept: string) {
@@ -497,7 +555,8 @@ export function createSeriesProvider(clientId?: string, options: { fetch?: typeo
       if (!validId(listing.id) || !HASH.test(listing.infoHash) || !safeTitle(listing.title)) invalidTorrent();
       const key = JSON.stringify([listing.id, listing.infoHash, listing.title, catalogTitles]);
       return metadata.get(key, async () => {
-        const bytes = await read(new URL(`/download/${listing.id}.torrent`, NYAA), 'application/x-bittorrent');
+        const sourceRef = createHash('sha256').update('bt:' + listing.infoHash.toLowerCase()).digest('hex').slice(0, 16);
+        const bytes = await read(new URL(`/download/${listing.id}.torrent`, NYAA), 'application/x-bittorrent', sourceRef);
         return { ...verifySeriesMetainfo(bytes, listing, catalogTitles), bytes };
       });
     },

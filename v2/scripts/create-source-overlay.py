@@ -9,6 +9,10 @@ import tarfile
 from native_source_overrides import validate_windows_overrides
 from linux_source_deltas import prepare_linux_delta
 
+OTEL_SOURCE_NAME = 'opentelemetry-cpp-v1.30.0.tar.gz'
+OTEL_SOURCE_SHA256 = '85aae7a42d7b71d17e510ddebc85db622d9078cc6d29cf9fb7373014b063859f'
+OTEL_LICENSE_PATH = 'licenses/opentelemetry-cpp-LICENSE'
+
 
 def sha(path):
     with path.open('rb') as stream:
@@ -27,6 +31,7 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--linux-source-delta', type=Path,
                         help='Authenticated collector cache for every changed Ubuntu source revision')
+    parser.add_argument('--otel-cpp-source', type=Path, help='Pinned source archive for the optional static desktop SDK')
     args = parser.parse_args()
     base, output = args.base_source_kit.resolve(), args.output.resolve()
     receipt = load(base / 'source-kit.json')
@@ -38,6 +43,17 @@ def main():
             raise ValueError('The base source kit failed verification')
     windows, linux = (load(bundle / 'runtime-manifest.json')
                       for bundle in (args.windows_bundle, args.linux_bundle))
+    otel_bundles = [bundle for bundle in (args.windows_bundle, args.linux_bundle)
+                    if (bundle / OTEL_LICENSE_PATH).is_file()]
+    if bool(otel_bundles) != bool(args.otel_cpp_source):
+        parser.error('Supply the pinned OpenTelemetry C++ archive when shipping desktop tracing')
+    if args.otel_cpp_source:
+        if sha(args.otel_cpp_source) != OTEL_SOURCE_SHA256:
+            parser.error('OpenTelemetry C++ source archive checksum differs from the release pin')
+        with tarfile.open(args.otel_cpp_source, 'r:gz') as archive:
+            license_text = archive.extractfile('opentelemetry-cpp-1.30.0/LICENSE').read()
+        if any((bundle / OTEL_LICENSE_PATH).read_bytes() != license_text for bundle in otel_bundles):
+            parser.error('The bundled OpenTelemetry license must match the verified source archive')
     if windows['version'] != linux['version']:
         raise ValueError('Platform versions differ')
     old_windows = load(base / 'build-inputs/windows-runtime-manifest.json')
@@ -86,6 +102,10 @@ def main():
             shutil.copyfile(file, target)
         (output / 'linux-source-receipt.json').write_text(json.dumps(linux_delta['receipt'], indent=2), encoding='utf-8')
         (output / 'build-inputs/linux-source-delta-receipt.json').write_text(json.dumps(linux_delta['deltaReceipt'], indent=2), encoding='utf-8')
+    if args.otel_cpp_source:
+        target = output / 'dependencies/opentelemetry' / OTEL_SOURCE_NAME
+        target.parent.mkdir(parents=True)
+        shutil.copyfile(args.otel_cpp_source, target)
     (output / 'README.txt').write_text(
         f"WatchPair {windows['version']} corresponding source\n\n"
         f"Materialize a new complete source kit from the pinned {receipt['version']} base and this overlay. "

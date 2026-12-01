@@ -6,15 +6,19 @@ import { buildRelay } from '../src/relay.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer as createTcpServer, connect as connectTcp, type Socket } from 'node:net';
 import { SeriesProviderError, verifySeriesMetainfo, type SeriesCatalog, type SeriesListing, type SeriesProvider } from '../src/series-provider.js';
+import { startTracing } from '../src/tracing.js';
 
 function seriesFixture(): SeriesProvider {
   const catalog: SeriesCatalog = { id: 101, title: 'Test Anime', status: 'currently_airing', episodeCount: 12,
     broadcastDayJapan: null, broadcastTimeJapan: null };
   const releases = new Map<number, { listing: SeriesListing; bytes: Buffer }>();
-  for (const [id, title, uploader] of [
+  const fixtures: [number, string, string][] = [
     [100, '[Origin] Test Anime - 07 (1080p)', 'Original'],
     [101, '[Other] Test Anime - 08 (1080p)', 'Alternative'],
-  ] as const) {
+  ];
+  if (process.argv.includes('--series-scheduled'))
+    fixtures.push([102, '[Origin] Test Anime - 08 (1080p)', 'Original']);
+  for (const [id, title, uploader] of fixtures) {
     const name = title + '.mkv';
     const info = Buffer.concat([Buffer.from('d6:lengthi123e4:name' + Buffer.byteLength(name) + ':' + name + '12:piece lengthi16384e6:pieces20:'),
       Buffer.alloc(20, id), Buffer.from('e')]);
@@ -33,10 +37,14 @@ function seriesFixture(): SeriesProvider {
     searchReleases: async (_query, uploader) => [...releases.values()].map(record => record.listing)
       .filter(listing => !uploader || listing.uploader === uploader),
     listing: async id => get(id).listing,
-    metadata: async listing => verifySeriesMetainfo(get(listing.id).bytes, listing),
+    metadata: async listing => {
+      const { bytes } = get(listing.id);
+      return { ...verifySeriesMetainfo(bytes, listing), bytes };
+    },
   };
 }
 
+const tracing = startTracing('pilot-fixture');
 const relayKey=randomBytes(32),relay=await buildRelay(relayKey);
 await relay.listen({host:'127.0.0.1',port:0});
 const relayAddress=relay.server.address();if(!relayAddress||typeof relayAddress==='string')throw new Error('No test relay');
@@ -147,7 +155,7 @@ if (!address || typeof address === 'string') throw new Error('No local test list
 process.stdout.write(JSON.stringify({ port: address.port }) + '\n');
 const input = createInterface({ input: process.stdin });
 input.on('line', text => {
-  const value = JSON.parse(text) as { dropPath?: string;advanceTimeMs?:number;inspectRoom?:string;directFault?:string;runSeries?:boolean };
+  const value = JSON.parse(text) as { dropPath?: string;advanceTimeMs?:number;inspectRoom?:string;directFault?:string;runSeries?:boolean;flushTraces?:boolean };
   if (['none','blocked','oneway','simultaneous'].includes(value.directFault ?? '')) { directFault = value.directFault!; process.stdout.write(JSON.stringify({directFault})+'\n'); }
   if (value.dropPath === '/commands' || value.dropPath === '/v2/rooms') { dropPath = value.dropPath; process.stdout.write('{"armed":true}\n'); }
   if(typeof value.advanceTimeMs==='number'&&value.advanceTimeMs>0&&value.advanceTimeMs<=60000){clockOffset+=value.advanceTimeMs;engine.tick();process.stdout.write('{"advanced":true}\n');}
@@ -155,6 +163,9 @@ input.on('line', text => {
   if (value.runSeries && series) void series.runOnce().then(
     () => process.stdout.write('{"seriesChecked":true}\n'),
     () => process.stdout.write('{"seriesChecked":false}\n'));
+  if (value.flushTraces) void Promise.resolve(tracing?.forceFlush()).then(
+    () => process.stdout.write('{"tracesFlushed":true}\n'),
+    () => process.stdout.write('{"tracesFlushed":false}\n'));
 });
 const stop = async () => { input.close();for(const socket of directSockets)socket.destroy();blackhole.close();simultaneous.close();await app.close();await relay.close(); process.exit(0); };
 process.on('SIGTERM', () => { void stop(); }); process.on('SIGINT', () => { void stop(); });

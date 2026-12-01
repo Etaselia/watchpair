@@ -4,11 +4,18 @@
 #include <QTimer>
 namespace wp {
 AppServices::AppServices(const QString &profile, QObject *parent, bool localOnly, bool headless)
-    : QObject(parent), store(profile), transfers(store, nullptr, localOnly), library(store),
+    : QObject(parent), store(profile), diagnostics(store.profile()), transfers(store, nullptr, localOnly), library(store),
       direct(store, library, transfers), resolver(store), rooms(store),
       media(store, rooms, transfers, resolver, library, direct),
       sharing(store, rooms, media, library, transfers), player(nullptr, headless),
       playback(store, rooms, media, transfers, player), storage(*this), releases(store, transfers) {
+  diagnostics.record(QStringLiteral("SESSION_START"));
+  const auto trace = [this](const QString &code, const QString &operation, const QJsonObject &fields) {
+    diagnostics.record(code, operation, fields);
+  };
+  connect(&resolver, &SourceResolver::trace, this, trace);
+  connect(&rooms, &RoomClient::trace, this, trace);
+  connect(&media, &RoomMedia::trace, this, trace);
   connect(&releases, &ReleaseManager::problem, this, [this](const QString &code, const QString &text) {
     log(code, text);
     emit issue(code, text);
@@ -26,8 +33,8 @@ AppServices::AppServices(const QString &profile, QObject *parent, bool localOnly
   playback.setSubtitleProvider(
       [this](const QString &room, const QString &key) { return sharing.subtitleFile(room, key); });
   connect(&transfers, &TransferEngine::message, this,
-          [this](const QString &, const QString &code, const QString &text) {
-            log(code, text);
+          [this](const QString &transfer, const QString &code, const QString &text) {
+            log(code, text, {}, {{QStringLiteral("transferRef"), diagnosticRef(transfer)}});
             if (code == QStringLiteral("TORRENT_ERROR") || code == QStringLiteral("STATE_SAVE_FAILED") ||
                 code == QStringLiteral("MOVE_FAILED") || code == QStringLiteral("LISTEN_FAILED"))
               emit issue(code, text);
@@ -92,6 +99,7 @@ void AppServices::shutdown() {
   check.start(25);
   if (transfers.pendingCheckpoints())
     pending.exec(QEventLoop::ExcludeUserInputEvents);
+  diagnostics.record(QStringLiteral("SESSION_STOP"));
 }
 void AppServices::perform(const std::function<void()> &action) {
   try {
@@ -105,18 +113,21 @@ void AppServices::perform(const std::function<void()> &action) {
     emit issue(QStringLiteral("ACTION_FAILED"), text);
   }
 }
-void AppServices::log(const QString &code, const QString &text, const QString &operation) {
+void AppServices::log(const QString &code, const QString &text, const QString &operation, const QJsonObject &fields) {
   if (!activity_.isEmpty()) {
     const auto last = activity_.last().toObject();
     if (last.value(QStringLiteral("code")).toString() == code &&
         last.value(QStringLiteral("message")).toString() == text &&
+        last.value(QStringLiteral("operation")).toString() == operation &&
+        last.value(QStringLiteral("fields")).toObject() == fields &&
         QDateTime::currentMSecsSinceEpoch() - last.value(QStringLiteral("at")).toInteger() < 2000)
       return;
   }
+  diagnostics.record(code, operation, fields);
   activity_.append(QJsonObject{{QStringLiteral("at"), QDateTime::currentMSecsSinceEpoch()},
                                {QStringLiteral("code"), code},
                                {QStringLiteral("message"), text},
-                               {QStringLiteral("operation"), operation}});
+                               {QStringLiteral("operation"), operation}, {QStringLiteral("fields"), fields}});
   while (activity_.size() > 500)
     activity_.removeFirst();
   emit activityChanged();

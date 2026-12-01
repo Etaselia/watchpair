@@ -1,4 +1,5 @@
 #pragma once
+#include "diagnostic_log.h"
 #include "playback_controller.h"
 #include "release_manager.h"
 #include "sharing_service.h"
@@ -12,9 +13,11 @@ public:
   void restore();
   void shutdown();
   void perform(const std::function<void()> &action);
-  void log(const QString &code, const QString &message, const QString &operation = {});
+  void log(const QString &code, const QString &message, const QString &operation = {},
+           const QJsonObject &fields = {});
   QJsonArray activity() const { return activity_; }
   LocalStore store;
+  DiagnosticLog diagnostics;
   TransferEngine transfers;
   LibraryService library;
   DirectDownloads direct;

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { inSpan } from './tracing.js';
 import { Engine } from './engine.js';
 import { DomainError, requireThat, type Entry, type FileDescriptor, type Source } from './protocol.js';
 import {
@@ -665,8 +666,8 @@ export class SeriesService {
     const original = this.engine.store.dueSeries(this.engine.now(), 1)[0];
     if (!original) return;
     try {
-      if (original.pendingSeed) await this.pollSeed(original, original.pendingSeed);
-      else await this.pollFollow(original);
+      const seed = original.pendingSeed;
+      await inSpan('series.check', () => seed ? this.pollSeed(original, seed) : this.pollFollow(original));
     }
     catch (error) {
       if (error instanceof DomainError && ['SERIES_CONFLICT', 'SERIES_NOT_FOUND', 'ROOM_NOT_FOUND'].includes(error.code)) return;

@@ -197,7 +197,9 @@ int main(int argc, char **argv) {
     if (args.isSet(QStringLiteral("exit-after")))
       QTimer::singleShot(std::clamp(args.value(QStringLiteral("exit-after")).toInt(), 3000, 600000), &window,
                          &QApplication::quit);
-    return app.exec();
+    const int result = app.exec();
+    wp::shutdownTracing();
+    return result;
   } catch (const std::exception &e) {
     if (args.isSet(QStringLiteral("non-interactive")))
       qCritical("WatchPair startup failed: %s", e.what());

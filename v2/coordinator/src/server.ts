@@ -3,7 +3,7 @@ import websocket from '@fastify/websocket';
 import rateLimit from '@fastify/rate-limit';
 import { WebSocket } from 'ws';
 import { z, ZodError } from 'zod';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { issueTicket } from './relay.js';
@@ -11,10 +11,12 @@ import { Store } from './store.js';
 import { Engine } from './engine.js';
 import { PROTOCOL, DomainError, socketMessageSchema, type Change } from './protocol.js';
 import { SeriesService } from './series.js';
-import { MAX_SERIES_METADATA_BYTES, type SeriesProvider } from './series-provider.js';
+import { MAX_SERIES_METADATA_BYTES, sharedSeriesMetadata, type SeriesProvider } from './series-provider.js';
+import { SpanKind, type SpanContext } from '@opentelemetry/api';
+import { currentTrace, extractTrace, inSpan, traceEvent, traceHeader } from './tracing.js';
 
 const name = z.string().trim().min(1).max(100).refine(v => !/[\x00-\x1f\x7f]/.test(v));
-const VERSION = '2.0.5';
+export const VERSION = '2.0.6';
 const MAX_COMMAND_BYTES = 12 * 1024 * 1024;
 const capability = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const createBody = z.object({ name, memberName: name, retryKey: capability }).strict();
@@ -36,7 +38,7 @@ const seriesAction = z.object({ revision: z.number().int().min(1).max(Number.MAX
   expectedAirAt: seriesAirtime.optional(), finalEpisode: episodeNumber.nullable().optional(), alternativeId: z.string().uuid().optional(),
   draftId: z.string().uuid().optional(), entryId: seriesEntryId.optional() }).strict();
 type Socket = { ws: WebSocket; roomId: string; memberId: string; token: string; connectionId: string;
-  helpsSeries: boolean; helpsLookup: boolean; seriesEvents: boolean; network: string | null };
+  helpsSeries: boolean; helpsLookup: boolean; seriesEvents: boolean; receiveTrace: boolean; network: string | null };
 
 function networkAddress(address: string) {
   const ip = address.toLowerCase().split('%', 1)[0]!;
@@ -89,7 +91,14 @@ export async function buildServer(options: ServerOptions = {}) {
         if (engine.authenticate(room, connection.token).live?.connectionId !== connectionId) continue;
       }
       catch { continue; }
-      if (send(connection.ws, { ...request, reportFailure: true })) return { memberId, connectionId, network };
+      const traceparent = connection.receiveTrace ? traceHeader() : undefined;
+      if (send(connection.ws, { ...request, reportFailure: true, traceparent })) {
+        const trace = traceEvent('series.desktop.assigned', { attributes: { 'watchpair.lookup.kind':
+          request.type === 'series.metadata' ? 'metadata' : request.kind } });
+        app.log.info({ event: 'series_desktop_request', operation: request.requestId, traceId: trace?.traceId, spanId: trace?.spanId,
+          kind: request.type === 'series.metadata' ? 'metadata' : request.kind }, 'Series lookup assigned to desktop');
+        return { memberId, connectionId, network };
+      }
     }
   }) : null;
   const token = (request: FastifyRequest) => {
@@ -101,8 +110,21 @@ export async function buildServer(options: ServerOptions = {}) {
   const roomId = (request: FastifyRequest) => (request.params as { roomId: string }).roomId;
   const auth = (request: FastifyRequest) => engine.authenticate(roomId(request), token(request));
   const requireMember = async (request: FastifyRequest) => { auth(request); };
+  const sourceRef = (id: string) => createHash('sha256').update(id).digest('hex').slice(0, 16);
+  const publishedTraces = new Map<string, { context: SpanContext; at: number }>();
+  const traceKey = (room: string, source: string) => room + '/' + source;
+  engine.on('seriesEpisodeAdded', (room: string, sourceId: string) => {
+    const published = traceEvent('series.episode.queued', { attributes: { 'watchpair.source.ref': sourceRef(sourceId) } });
+    app.log.info({ event: 'series_episode_queued', sourceRef: sourceRef(sourceId), traceId: published?.traceId,
+      spanId: published?.spanId }, 'Series episode queued');
+    if (published) {
+      if (publishedTraces.size >= 1024) publishedTraces.delete(publishedTraces.keys().next().value!);
+      publishedTraces.set(traceKey(room, sourceId), { context: published, at: engine.now() });
+    }
+  });
   app.addHook('onRequest', async (request, reply) => {
     if (request.routeOptions.url?.startsWith('/v2/rooms')) reply.header('Cache-Control', 'no-store');
+    if (request.url.startsWith('/v2/')) reply.header('X-WatchPair-Request-Id', request.id);
     if (request.url.startsWith('/v2/') && request.headers['x-watchpair-protocol'] !== String(PROTOCOL))
       throw new DomainError('UPDATE_REQUIRED', 'This coordinator requires WatchPair protocol 2. Update the desktop app.', 426);
   });
@@ -140,6 +162,27 @@ export async function buildServer(options: ServerOptions = {}) {
     const body = recoveryBody.parse(request.body); return engine.recover(roomId(request), body.recovery, body.retryKey);
   });
   app.get('/v2/rooms/:roomId', async request => { auth(request); return engine.snapshot(roomId(request)); });
+  app.get('/v2/rooms/:roomId/torrent-metadata/:hash', { config: { rateLimit: { max: 150, timeWindow: '1 minute' } },
+    onRequest: requireMember }, async request => {
+    const hash = z.string().regex(/^[a-f0-9]{40}$/).parse((request.params as { hash: string }).hash);
+    const sourceId = `bt:${hash}`, room = engine.room(roomId(request));
+    const source = room.sources.find(item => item.id === sourceId && item.identity === sourceId &&
+      item.kind === 'torrent' && /^https:\/\/nyaa\.si\/download\/[0-9]+\.torrent$/.test(item.uri));
+    const published = source && publishedTraces.get(traceKey(room.id, sourceId));
+    const links = published && engine.now() - published.at < 48 * 60 * 60_000 ? [{ context: published.context }] : [];
+    return inSpan('room.torrent_metadata', span => {
+      const cached = source && store.getSeriesMetadata(hash, engine.now());
+      const bytes = cached && sharedSeriesMetadata(cached, hash);
+      span.setAttribute('watchpair.cache.hit', Boolean(bytes));
+      span.setAttribute('http.response.status_code', bytes ? 200 : 404);
+      const active = currentTrace();
+      app.log.info({ event: 'room_torrent_metadata', requestId: request.id, cacheHit: Boolean(bytes),
+        sourceRef: sourceRef(sourceId), traceId: active?.traceId, spanId: active?.spanId }, 'Room torrent metadata requested');
+      if (!bytes) throw new DomainError('TORRENT_METADATA_UNAVAILABLE', 'Verified torrent metadata is not cached.', 404);
+      return { metadata: bytes.toString('base64') };
+    }, { kind: SpanKind.SERVER, links, attributes: { 'watchpair.source.ref': sourceRef(sourceId) } },
+    extractTrace(request.headers.traceparent));
+  });
   app.post('/v2/rooms/:roomId/commands', { bodyLimit: MAX_COMMAND_BYTES, onRequest: requireMember },
     async request => engine.command(roomId(request), auth(request).id, request.body));
   const requireSeries = () => {
@@ -165,14 +208,17 @@ export async function buildServer(options: ServerOptions = {}) {
       c.ws.readyState === WebSocket.OPEN);
     const mode = request.headers['x-watchpair-series-interactive'] === '1' ?
       { connectionId: local?.connectionId, signal: AbortSignal.timeout(23_000) } : undefined;
-    const result = await requireSeries().preview(roomId(request), member.id, seriesPreview.parse(request.body),
-      !mode && request.headers['x-watchpair-series-lookup'] === '1', mode);
+    const result = await inSpan('series.preview', () =>
+      requireSeries().preview(roomId(request), member.id, seriesPreview.parse(request.body),
+        !mode && request.headers['x-watchpair-series-lookup'] === '1', mode),
+    { kind: SpanKind.SERVER }, extractTrace(request.headers.traceparent));
     auth(request);
     return result;
   });
   app.post('/v2/rooms/:roomId/series', { onRequest: requireMember }, async request => {
     const member = auth(request);
-    return requireSeries().add(roomId(request), member.id, seriesConfirm.parse(request.body));
+    return inSpan('series.follow.create', () => requireSeries().add(roomId(request), member.id, seriesConfirm.parse(request.body)),
+      { kind: SpanKind.SERVER }, extractTrace(request.headers.traceparent));
   });
   app.addContentTypeParser(['application/vnd.watchpair.torrent', 'application/vnd.watchpair.nyaa'], { parseAs: 'buffer' },
     (_request, body, done) => done(null, body));
@@ -185,7 +231,10 @@ export async function buildServer(options: ServerOptions = {}) {
       const id = z.string().uuid().parse((request.params as { requestId: string }).requestId);
       if (!Buffer.isBuffer(request.body))
         throw new DomainError('SERIES_METADATA_INVALID', 'Send the Nyaa response as a binary body.', 415);
-      return requireSeries().acceptMetadata(roomId(request), member.id, member.live?.connectionId ?? '', id, request.body, kind === 'lookup');
+      const body = request.body;
+      return inSpan('series.desktop.result', () =>
+        requireSeries().acceptMetadata(roomId(request), member.id, member.live?.connectionId ?? '', id, body, kind === 'lookup'),
+      { kind: SpanKind.SERVER, attributes: { 'watchpair.lookup.kind': kind } }, extractTrace(request.headers.traceparent));
     });
   }
   app.post('/v2/rooms/:roomId/series/:seriesId/actions', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } }, onRequest: requireMember }, async request => {
@@ -216,6 +265,7 @@ export async function buildServer(options: ServerOptions = {}) {
       helpsSeries: request.headers['x-watchpair-series-metadata'] === '1',
       helpsLookup: request.headers['x-watchpair-series-lookup'] === '1',
       seriesEvents: request.headers['x-watchpair-series-events'] === '1' || request.headers['x-watchpair-series-metadata'] === '1',
+      receiveTrace: request.headers['x-watchpair-trace'] === '1',
       network: networkAddress(request.ip) };
     sockets.add(connection);
     let windowAt = engine.now(), messages = 0;

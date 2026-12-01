@@ -782,6 +782,66 @@ private slots:
     QVERIFY(QFileInfo::exists(root + QStringLiteral("/unrelated.txt")));
     QCOMPARE(app.store.all(QStringLiteral("retained-media")).size(), 0);
   }
+  void diagnosticsSurviveRestartAndRetainOnlyAllowedFields() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const auto operation = QStringLiteral("12345678-1234-1234-1234-123456789012");
+    const auto privateText = QStringLiteral("https://secret.example/private?invite=do-not-export");
+    wp::DiagnosticLog first(tmp.path());
+    first.record(QStringLiteral("SOURCE_HTTP_RESULT"), operation,
+                 {{QStringLiteral("route"), QStringLiteral("nyaa")}, {QStringLiteral("httpStatus"), 504},
+                  {QStringLiteral("message"), privateText}, {QStringLiteral("roomRef"), privateText}});
+    wp::DiagnosticLog restarted(tmp.path());
+    const auto path = first.directory() + QStringLiteral("/events.jsonl");
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Append));
+    const auto padding = QByteArray(1024 * 1024 - file.size() - 3, ' ') + '\n';
+    QCOMPARE(file.write(padding), padding.size());
+    file.close();
+    restarted.record(QStringLiteral("COORDINATOR_SOCKET_TLS"), {},
+                     {{QStringLiteral("tlsErrors"), QJsonArray{9, privateText}}});
+    const auto history = restarted.history();
+    QCOMPARE(history.size(), 2);
+    QCOMPARE(history.first().toObject().value(QStringLiteral("operation")).toString(), operation);
+    QCOMPARE(history.first().toObject().value(QStringLiteral("httpStatus")).toInt(), 504);
+    QCOMPARE(history.last().toObject().value(QStringLiteral("tlsErrors")).toArray(), QJsonArray{9});
+    QVERIFY(history.first().toObject().value(QStringLiteral("session")) !=
+            history.last().toObject().value(QStringLiteral("session")));
+    QVERIFY(!QJsonDocument(history).toJson().contains(privateText.toUtf8()));
+    QVERIFY(QFileInfo::exists(first.directory() + QStringLiteral("/events.previous.jsonl")));
+  }
+
+  void torrentOriginFailureCarriesStatusAndOperationWithoutUrl() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    wp::LocalStore store(tmp.path() + QStringLiteral("/profile"));
+    wp::SourceResolver resolver(store);
+    QSignalSpy trace(&resolver, &wp::SourceResolver::trace), failed(&resolver, &wp::SourceResolver::failed);
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    connect(&server, &QTcpServer::newConnection, this, [&] {
+      auto *socket = server.nextPendingConnection();
+      connect(socket, &QTcpSocket::readyRead, socket, [socket] {
+        if (!socket->peek(socket->bytesAvailable()).contains("\r\n\r\n"))
+          return;
+        socket->readAll();
+        socket->write("HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        socket->disconnectFromHost();
+      });
+    });
+    const auto operation = resolver.resolve(
+        QStringLiteral("http://127.0.0.1:%1/series.torrent?auth=private-value").arg(server.serverPort()));
+    QTRY_COMPARE_WITH_TIMEOUT(failed.size(), 1, 5000);
+    QCOMPARE(failed.first()[0].toString(), operation);
+    QCOMPARE(failed.first()[1].toString(), QStringLiteral("SOURCE_NETWORK"));
+    QCOMPARE(trace.size(), 2);
+    QCOMPARE(trace.last()[1].toString(), operation);
+    const auto fields = trace.last()[2].toJsonObject();
+    QCOMPARE(fields.value(QStringLiteral("httpStatus")).toInt(), 504);
+    QCOMPARE(fields.value(QStringLiteral("route")).toString(), QStringLiteral("origin"));
+    QVERIFY(!QJsonDocument(fields).toJson().contains("private-value"));
+  }
+
   void sourceResolutionAndDirectIntegrityWithHardLimit() {
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
@@ -864,6 +924,8 @@ int main(int argc, char **argv) {
   QCoreApplication app(argc, argv);
   wp::configureNativeRuntime();
   LocalServices tests;
-  return QTest::qExec(&tests, argc, argv);
+  const auto status = QTest::qExec(&tests, argc, argv);
+  wp::shutdownTracing();
+  return status;
 }
 #include "local_services.moc"

@@ -46,6 +46,7 @@ signals:
   void prepared(QJsonObject source);
   void changed(QString room);
   void error(QString room, QString code, QString message);
+  void trace(QString code, QString operation, QJsonObject fields);
 
 private:
   QString bindingKey(const QString &room, const QString &source) const;
@@ -69,7 +70,9 @@ private:
   LibraryService &library_;
   DirectDownloads &direct_;
   QHash<QString, QJsonObject> resolving_, identifying_, publishing_;
+  QHash<QString, TraceSpan> acquisitionTraces_;
   QHash<QString, QJsonObject> torrentDefaults_;
+  QHash<QString, int> tracedDemand_;
   QSet<QString> sourceRequests_, hashing_, fingerprintRooms_;
   QQueue<QPair<QString, int>> identificationQueue_;
   QSet<QString> queuedIdentification_;

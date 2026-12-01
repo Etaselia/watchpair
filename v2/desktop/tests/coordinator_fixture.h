@@ -14,7 +14,7 @@ public:
       process_.waitForFinished(3000);
     }
   }
-  void start(const QString &database, bool seriesFixture = false) {
+  void start(const QString &database, bool seriesFixture = false, bool scheduledRelease = false) {
     const auto script =
         QString::fromUtf8(WATCHPAIR_COORDINATOR_DIR) + QStringLiteral("/dist/tests/native-server.js");
     if (!QFileInfo::exists(script))
@@ -23,6 +23,8 @@ public:
     QStringList arguments{script, database};
     if (seriesFixture)
       arguments << QStringLiteral("0") << QStringLiteral("--series-fixture");
+    if (scheduledRelease)
+      arguments << QStringLiteral("--series-scheduled");
     process_.start(qEnvironmentVariable("WATCHPAIR_NODE", QStringLiteral("node")), arguments);
     if (!process_.waitForStarted(5000))
       throw std::runtime_error("Cannot start the coordinator fixture");
@@ -58,7 +60,13 @@ public:
   }
   bool blockDirect() { return directFault(QStringLiteral("blocked")); }
   bool checkSeries() {
-    process_.write("{\"runSeries\":true}\n");
+    return control(R"({"runSeries":true})", QStringLiteral("seriesChecked"));
+  }
+  bool flushTraces() {
+    return control(R"({"flushTraces":true})", QStringLiteral("tracesFlushed"));
+  }
+  bool control(const QByteArray &request, const QString &reply) {
+    process_.write(request + '\n');
     process_.waitForBytesWritten(1000);
     QElapsedTimer clock;
     clock.start();
@@ -66,8 +74,8 @@ public:
       process_.waitForReadyRead(100);
       while (process_.canReadLine()) {
         const auto result = QJsonDocument::fromJson(process_.readLine()).object();
-        if (result.contains(QStringLiteral("seriesChecked")))
-          return result.value(QStringLiteral("seriesChecked")).toBool();
+        if (result.contains(reply))
+          return result.value(reply).toBool();
       }
     }
     return false;

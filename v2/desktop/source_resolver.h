@@ -16,7 +16,9 @@ class SourceResolver final : public QObject {
 public:
   explicit SourceResolver(LocalStore &store, QObject *parent = nullptr);
   ~SourceResolver() override;
-  QString resolve(const QString &input, bool automatic = false);
+  QString resolve(const QString &input, bool automatic = false, QString operation = {},
+                  const QString &expectedIdentity = {}, const QByteArray &traceparent = {});
+  QString cacheTorrent(const QByteArray &data, const QString &expectedIdentity = {});
   void setBudget(std::shared_ptr<HttpBudget> budget) { budget_ = std::move(budget); }
   void cancel(const QString &operationId);
   void networkChanged();
@@ -25,12 +27,11 @@ signals:
   void failed(QString operationId, QString code, QString message);
   void progress(QString operationId, QString message);
   void networkActivity(int requests);
+  void trace(QString code, QString operation, QJsonObject fields);
 
 private:
-  QString cacheTorrent(const QByteArray &data);
-  void fetchTorrent(const QString &operation, const QUrl &url, bool automatic);
-  void probeMedia(const QString &operation, const QUrl &url, bool automatic);
-  void fetch(const QString &operation, const QUrl &url, bool head, bool automatic);
+  void fetch(const QString &operation, const QUrl &url, bool head, bool automatic,
+             const QString &expectedIdentity = {}, const QByteArray &traceparent = {});
   LocalStore &store_;
   QThreadPool pool_;
   QHash<QString, std::shared_ptr<HttpControl>> pending_;

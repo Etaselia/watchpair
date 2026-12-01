@@ -5,6 +5,7 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -550,8 +551,8 @@ DiagnosticsPage::DiagnosticsPage(AppServices &app, QWidget *parent) : QWidget(pa
   auto *layout = new QVBoxLayout(this);
   layout->setContentsMargins(24, 22, 24, 18);
   heading(tr("Diagnostics"), layout);
-  auto *label = new QLabel(tr("Connection, playback and transfer events. Export removes private room links, "
-                              "tokens, source URLs and local file paths."));
+  auto *label = new QLabel(tr("Recent activity for this session. The diagnostic report includes retained network "
+                              "and transfer traces from previous sessions."));
   label->setWordWrap(true);
   label->setObjectName(QStringLiteral("muted"));
   layout->addWidget(label);
@@ -559,8 +560,15 @@ DiagnosticsPage::DiagnosticsPage(AppServices &app, QWidget *parent) : QWidget(pa
   text_->setReadOnly(true);
   text_->setLineWrapMode(QPlainTextEdit::NoWrap);
   layout->addWidget(text_, 1);
+  auto *actions = new QHBoxLayout;
+  auto *logFolder = new QLabel(tr("Logs: %1").arg(QDir::toNativeSeparators(app_.diagnostics.directory())));
+  logFolder->setTextFormat(Qt::PlainText);
+  logFolder->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  logFolder->setWordWrap(true);
+  actions->addWidget(logFolder, 1);
   auto *exportButton = new QPushButton(tr("Export diagnostic report…"));
-  layout->addWidget(exportButton, 0, Qt::AlignRight);
+  actions->addWidget(exportButton);
+  layout->addLayout(actions);
   connect(exportButton, &QPushButton::clicked, this, [this] {
     const auto path = QFileDialog::getSaveFileName(
         this, tr("Export diagnostics"), QStringLiteral("watchpair-diagnostics.json"), tr("JSON (*.json)"));
@@ -610,6 +618,7 @@ QByteArray DiagnosticsPage::report() const {
                                    {QStringLiteral("qt"), QString::fromLatin1(qVersion())},
                                    {QStringLiteral("platform"), QGuiApplication::platformName()},
                                    {QStringLiteral("events"), events},
+                                   {QStringLiteral("trace"), app_.diagnostics.history()},
                                    {QStringLiteral("rooms"), rooms},
                                    {QStringLiteral("transfers"), transfers}})
       .toJson();

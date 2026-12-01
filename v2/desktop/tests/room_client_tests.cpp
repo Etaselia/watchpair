@@ -1,5 +1,6 @@
 #include "coordinator_fixture.h"
 #include "room_client.h"
+#include "diagnostic_log.h"
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -104,6 +105,34 @@ QJsonObject status(wp::RoomClient &client, const QString &key) {
 class RoomClients final : public QObject {
   Q_OBJECT
 private slots:
+  void rejectsUntrustedCertificateAndKeepsLocalTrace() {
+    const auto origin = qEnvironmentVariable("WATCHPAIR_OTEL_TEST_TLS_ORIGIN");
+    if (origin.isEmpty())
+      QSKIP("Set WATCHPAIR_OTEL_TEST_TLS_ORIGIN to an isolated untrusted HTTPS test server.");
+    QVERIFY(wp::tracingEnabled());
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    wp::LocalStore store(tmp.path());
+    wp::DiagnosticLog diagnostics(store.profile());
+    wp::RoomClient client(store);
+    connect(&client, &wp::RoomClient::trace, this, [&](const QString &code, const QString &operation,
+                                                     const QJsonObject &fields) { diagnostics.record(code, operation, fields); });
+    QSignalSpy failure(&client, &wp::RoomClient::error), entered(&client, &wp::RoomClient::entered);
+    client.create(origin, QStringLiteral("TLS fixture room"), QStringLiteral("Pilot fixture"));
+    QTRY_VERIFY_WITH_TIMEOUT(!failure.isEmpty(), 7000);
+    QVERIFY(entered.isEmpty());
+    bool found = false;
+    for (const auto &event : diagnostics.history()) {
+      const auto item = event.toObject();
+      if (item.value(QStringLiteral("code")).toString() != QStringLiteral("HTTP_TLS"))
+        continue;
+      QCOMPARE(item.value(QStringLiteral("traceId")).toString().size(), 32);
+      QCOMPARE(item.value(QStringLiteral("spanId")).toString().size(), 16);
+      QVERIFY(!item.value(QStringLiteral("tlsErrors")).toArray().isEmpty());
+      found = true;
+    }
+    QVERIFY(found);
+  }
   void seriesFallbackDefaultsOnAndIsStoredPerDevice() {
     QTemporaryDir tmp;
     wp::LocalStore store(tmp.filePath(QStringLiteral("client")));
@@ -319,5 +348,11 @@ private slots:
     QVERIFY(!host.connected(key));
   }
 };
-QTEST_GUILESS_MAIN(RoomClients)
+int main(int argc, char **argv) {
+  QCoreApplication app(argc, argv);
+  RoomClients tests;
+  const auto status = QTest::qExec(&tests, argc, argv);
+  wp::shutdownTracing();
+  return status;
+}
 #include "room_client_tests.moc"

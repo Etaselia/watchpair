@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { startTracing } from '../src/tracing.js';
 import {
   createSeriesProvider, episodeSearchTerms, parseNyaaListing, parseNyaaRss, parseSeriesTitle,
   releaseMatches, SeriesProviderError, verifySeriesMetainfo, type SeriesListing,
@@ -93,6 +94,22 @@ test('looks up a canonical view with a public uploader and restricts anchors to 
     infoHash: hash, publishedAt, uploader: 'DKB' });
   assert.equal(parseNyaaListing(html.replace('<a href="/user/DKB" title="User">DKB</a>', 'Anonymous'), id).uploader, undefined);
   assert.throws(() => parseNyaaListing(html.replace('/?c=1_2', '/?c=3_1'), id), /translated anime/);
+});
+
+test('records an upstream 504 without retaining the release query or headers', async () => {
+  const telemetry = startTracing('pilot-fixture');
+  const traces: unknown[] = [];
+  const provider = createSeriesProvider(undefined, {
+    fetch: async () => new Response(null, { status: 504, headers: { 'X-Private': 'secret-header-value' } }),
+    trace: event => traces.push(event),
+  });
+  await assert.rejects(provider.searchReleases('private search'), { status: 504 });
+  assert.equal(traces.length, 1);
+  const trace = traces[0] as Record<string, unknown>;
+  assert.equal(typeof trace.elapsedMs, 'number');
+  delete trace.elapsedMs;
+  assert.deepEqual(trace, { provider: 'nyaa', kind: 'search', httpStatus: 504, outcome: 'rejected', sourceRef: undefined });
+  await telemetry?.shutdown();
 });
 
 test('reconstructs the existing WatchPair wire descriptors from raw verified torrent bytes', () => {

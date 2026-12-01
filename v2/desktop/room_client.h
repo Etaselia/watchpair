@@ -1,5 +1,6 @@
 #pragma once
 #include "local_store.h"
+#include "tracing.h"
 #include <QElapsedTimer>
 #include <QHash>
 #include <QNetworkAccessManager>
@@ -42,6 +43,8 @@ public:
   void history(const QString &key, const QJsonObject &cursor = {}, const QString &search = {});
   void transferTicket(const QString &key, const QString &peer, quint16 listenPort);
   void refresh(const QString &key);
+  void loadTorrentMetadata(const QString &key, const QString &hash, const QString &operation,
+                           QObject *context, std::function<void(QByteArray)> callback, const QByteArray &parent = {});
   using SeriesReply = std::function<void(QJsonObject, QString)>;
   void probeSeriesFollows(const QString &key);
   bool seriesFollowsAvailable(const QString &key) const;
@@ -75,6 +78,7 @@ signals:
   void ticketReady(QString key, QString peer, QJsonObject ticket);
   void seriesCapabilityChanged(QString key);
   void seriesFollowsChanged(QString key, QJsonObject result);
+  void trace(QString code, QString operation, QJsonObject fields);
 
 private:
   struct Connection {
@@ -96,7 +100,9 @@ private:
   };
   using Reply = std::function<void(QJsonObject, int, QString, QString)>;
   Connection &connection(const QString &key) const;
-  void request(const QUrl &url, const QByteArray &token, const QJsonObject *body, Reply callback);
+  void request(const QUrl &url, const QByteArray &token, const QJsonObject *body, Reply callback,
+               const QString &operation = {}, const QByteArray &parent = {});
+  void traceHttp(QNetworkReply *reply, const QString &route, const QString &operation, TraceSpan span);
   void seriesRequest(const QString &key, const QString &suffix, const QJsonObject *body, QObject *context,
                      SeriesReply callback);
   void provideSeriesResponse(const QString &key, quint64 epoch, const QJsonObject &event);

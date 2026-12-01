@@ -462,6 +462,35 @@ test('season review recognizes a followed release by its room episode and learns
   assert.deepEqual({ searches: f.provider.searches.length, torrents: f.provider.metadataCalls.length }, calls);
 });
 
+test('only members of a room with the release can reuse its sanitized torrent metadata', async t => {
+  const f = await fixture(t);
+  const seed = f.provider.records.get(100)!;
+  const publicTracker = 'udp://tracker.opentrackr.org:1337/announce';
+  const unwantedTracker = 'https://private.example/announce?passkey=do-not-share';
+  const webSeed = 'http://127.0.0.1:8123/private';
+  const encode = (value: string) => value.length + ':' + value;
+  const bytes = Buffer.concat([Buffer.from(
+    'd8:announce' + encode(unwantedTracker) + '13:announce-listll' + encode(publicTracker) + 'ee'),
+    seed.bytes.subarray(1, -1), Buffer.from('8:url-list' + encode(webSeed) + 'e')]);
+  f.provider.metadata = async (listing, titles) => ({ ...verifySeriesMetainfo(bytes, listing, titles), bytes });
+  await f.add();
+  const path = '/torrent-metadata/' + seed.listing.infoHash;
+  const response = await f.app.inject({ url: f.path + path, headers: auth(f.guest.token) });
+  assert.equal(response.statusCode, 200, response.body);
+  assert.equal(response.headers['cache-control'], 'no-store');
+  assert.match(String(response.headers['x-watchpair-request-id']), /^[a-f0-9-]{36}$/);
+  const shared = Buffer.from(response.json().metadata, 'base64');
+  assert.deepEqual(verifySeriesMetainfo(shared, seed.listing), verifySeriesMetainfo(bytes, seed.listing));
+  assert.ok(shared.includes(publicTracker));
+  assert.ok(!shared.includes(unwantedTracker));
+  assert.ok(!shared.includes(webSeed));
+  const outsider = f.engine.create('Other room', 'Host', key());
+  assert.equal((await f.app.inject({ url: f.path + path, headers: auth(outsider.token) })).statusCode, 401);
+  assert.equal((await f.app.inject({ url: `/v2/rooms/${outsider.roomId}` + path, headers: auth(outsider.token) })).statusCode, 404);
+  f.now += 15 * 24 * 60 * 60_000;
+  assert.equal((await f.app.inject({ url: f.path + path, headers: auth(f.guest.token) })).statusCode, 404);
+});
+
 test('one click saves a pending follow even when metadata is down, and the VPS retries without a desktop', async t => {
   const f = await fixture(t);
   f.provider.beforeMetadata = async () => { throw new SeriesProviderError('Gateway timeout', 504); };

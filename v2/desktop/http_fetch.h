@@ -48,6 +48,8 @@ struct HttpResult {
   QByteArray etag;
   qint64 acceptedOffset = 0;
   int status = 0;
+  int curlCode = 0;
+  qint64 tlsVerifyCode = 0, dnsMs = 0, connectMs = 0, tlsMs = 0, elapsedMs = 0;
   bool cancelled = false;
 };
 // Blocking worker function. Native curl supplies explicit interface binding,

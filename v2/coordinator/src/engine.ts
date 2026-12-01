@@ -140,6 +140,9 @@ export class Engine extends EventEmitter {
     this.store.save(room, this.now(), { metadata: true, queue: true, series });
     this.rooms.set(room.id, room);
     this.notify(room, 'snapshot', this.snapshot(room.id));
+    for (const { episode, source } of additions)
+      if (episodes.some(record => record.episode === episode && record.disposition === 'added'))
+        this.emit('seriesEpisodeAdded', room.id, source.id);
     this.emit('seriesChanged', room.id);
   }
   private state(room: Room) {

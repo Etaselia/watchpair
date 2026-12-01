@@ -21,6 +21,12 @@ Local publication hashes original files and transfers verified chunks into recip
 
 Use **Storage** to preview cleanup, move owned copies, pin files and configure optional age/capacity policies. Pinned or active copies and external originals are protected. **Diagnostics** exports an allowlist of operational data without private paths, URLs, room credentials or recovery links.
 
+### OpenTelemetry pilot
+
+Set `WATCHPAIR_OTEL_ENDPOINT` on the coordinator and on each desktop participating in a diagnostic session. Use an OTLP/HTTP trace endpoint such as `http://127.0.0.1:14318/v1/traces` with a local collector. Remote endpoints require HTTPS. The desktop pilot build uses `-DWATCHPAIR_OTEL=ON` and the matching toolchain's OpenTelemetry C++ 1.30.0 SDK. The coordinator uses the official Node SDK. Both export to a bounded queue and keep uploads disabled when the endpoint is unset.
+
+The pilot covers series checks, provider and desktop requests, queued episodes, verified metadata, transfer creation and download approval. Cache reads link to coordinator publication traces retained in memory for up to 48 hours. **Diagnostics → Export diagnostic report…** includes the trace and span IDs for local TLS, HTTP and acquisition events, even when the collector is unreachable. The pilot sends operational fields and pseudonymous source references without titles, tokens, source URLs or file paths.
+
 ## Build
 
 Use CMake 3.22+, Ninja and a C++20 compiler. Dependencies are Qt Core/Gui/Widgets/OpenGLWidgets/Network/Sql/WebSockets/Concurrent/Test, libmpv, libtorrent-rasterbar, OpenSSL, curl and libarchive. Shipping builds use **Qt 6.12**. The code also compiles against older distribution Qt for comparison; that does not change the packaged platform target. Native DLLs and import libraries must use a matching toolchain and Release ABI.

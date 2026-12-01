@@ -1,4 +1,5 @@
 #include "room_client.h"
+#include "diagnostic_log.h"
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QHostAddress>
@@ -6,6 +7,7 @@
 #include <QPointer>
 #include <QRandomGenerator>
 #include <QRegularExpression>
+#include <QSslError>
 #include <QUrlQuery>
 #include <QUuid>
 #include <algorithm>
@@ -38,6 +40,13 @@ bool capability(const QString &value) {
 }
 bool roomId(const QString &value) {
   return !QUuid(value).isNull();
+}
+QJsonArray tlsErrorCodes(const QList<QSslError> &errors) {
+  QJsonArray codes;
+  for (const auto &error : errors)
+    if (codes.size() < 16)
+      codes.append(int(error.error()));
+  return codes;
 }
 qint64 seriesRetryDelay(const QNetworkReply &reply) {
   const auto status = reply.attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -107,7 +116,8 @@ QUrl RoomClient::validateServer(const QString &text) {
   url.setPath(QString());
   return url;
 }
-void RoomClient::request(const QUrl &url, const QByteArray &token, const QJsonObject *body, Reply callback) {
+void RoomClient::request(const QUrl &url, const QByteArray &token, const QJsonObject *body, Reply callback,
+                         const QString &operation, const QByteArray &parent) {
   QNetworkRequest request(url);
   request.setRawHeader("X-WatchPair-Protocol", "2");
   request.setRawHeader("Accept", "application/json");
@@ -117,7 +127,12 @@ void RoomClient::request(const QUrl &url, const QByteArray &token, const QJsonOb
     request.setRawHeader("X-WatchPair-Series-Lookup", "1");
     request.setRawHeader("X-WatchPair-Series-Interactive", "1");
   }
-  request.setTransferTimeout(seriesPreview ? 30000 : 15000);
+  const bool torrentMetadata = !operation.isEmpty();
+  const auto span = TraceSpan::start(torrentMetadata ? "desktop.torrent.metadata" : "desktop.coordinator.request", true, parent);
+  if (const auto header = span.traceparent(); !header.isEmpty())
+    request.setRawHeader("traceparent", header);
+  span.attribute("http.request.method", body ? QStringLiteral("POST") : QStringLiteral("GET"));
+  request.setTransferTimeout(torrentMetadata ? 5000 : seriesPreview ? 30000 : 15000);
   if (!token.isEmpty())
     request.setRawHeader("Authorization", "Bearer " + token);
   QNetworkReply *reply;
@@ -126,8 +141,14 @@ void RoomClient::request(const QUrl &url, const QByteArray &token, const QJsonOb
     reply = network_.post(request, QJsonDocument(*body).toJson(QJsonDocument::Compact));
   } else
     reply = network_.get(request);
-  connect(reply, &QNetworkReply::readyRead, this, [reply] {
-    if (reply->bytesAvailable() > 16 * 1024 * 1024)
+  traceHttp(reply, QStringLiteral("coordinator"), operation, span);
+  if (torrentMetadata)
+    QTimer::singleShot(7000, reply, [reply] {
+      if (reply->isRunning())
+        reply->abort();
+    });
+  connect(reply, &QNetworkReply::readyRead, this, [reply, torrentMetadata] {
+    if (reply->bytesAvailable() > (torrentMetadata ? 3 : 16) * 1024 * 1024)
       reply->abort();
   });
   connect(reply, &QNetworkReply::finished, this, [this, reply, callback = std::move(callback)] {
@@ -151,6 +172,69 @@ void RoomClient::request(const QUrl &url, const QByteArray &token, const QJsonOb
                   QStringLiteral("Could not reach the coordinator securely. Check its address, connection, "
                                  "and certificate; the pending operation can be retried.")));
   });
+}
+void RoomClient::traceHttp(QNetworkReply *reply, const QString &route, const QString &operation, TraceSpan span) {
+  const auto started = now();
+  span.attribute("watchpair.network.route", route);
+  connect(reply, &QNetworkReply::sslErrors, this, [this, route, operation, span](const QList<QSslError> &errors) {
+    auto fields = span.diagnosticFields();
+    fields.insert(QStringLiteral("route"), route);
+    fields.insert(QStringLiteral("tlsErrors"), tlsErrorCodes(errors));
+    if (!errors.isEmpty())
+      span.attribute("watchpair.tls.error_code", int(errors.first().error()));
+    span.error("tls_certificate");
+    emit trace(QStringLiteral("HTTP_TLS"), operation, fields);
+  });
+  connect(reply, &QNetworkReply::finished, this, [this, reply, route, operation, started, span] {
+    const auto status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (status)
+      span.attribute("http.response.status_code", status);
+    if (reply->error() != QNetworkReply::NoError) {
+      span.attribute("watchpair.qt.network_error", int(reply->error()));
+      span.error(reply->error() == QNetworkReply::SslHandshakeFailedError ? "tls_handshake" :
+                 status >= 400 ? "http_response" : "network_error");
+    }
+    span.end();
+    if (stopping_)
+      return;
+    if (operation.isEmpty() && status >= 200 && status < 300 && reply->error() == QNetworkReply::NoError)
+      return;
+    auto fields = span.diagnosticFields();
+    fields.insert(QStringLiteral("route"), route);
+    fields.insert(QStringLiteral("httpStatus"), status);
+    fields.insert(QStringLiteral("networkError"), int(reply->error()));
+    fields.insert(QStringLiteral("elapsedMs"), now() - started);
+    if (route == QStringLiteral("coordinator"))
+      fields.insert(QStringLiteral("requestId"), QString::fromLatin1(reply->rawHeader("X-WatchPair-Request-Id")));
+    emit trace(QStringLiteral("HTTP_RESULT"), operation, fields);
+  });
+}
+void RoomClient::loadTorrentMetadata(const QString &key, const QString &hash, const QString &operation,
+                                     QObject *context, std::function<void(QByteArray)> callback, const QByteArray &parent) {
+  if (!connected(key) || stopping_) {
+    callback({});
+    return;
+  }
+  const auto credential = connection(key).credential;
+  const auto token = credential.value(QStringLiteral("token")).toString().toLatin1();
+  const QPointer<QObject> guard(context);
+  request(endpoint(credential, QStringLiteral("/torrent-metadata/") + hash), token, nullptr,
+          [this, key, token, guard, callback = std::move(callback)](QJsonObject result, int, const QString &code,
+                                                                    const QString &) {
+            if (!guard)
+              return;
+            const auto it = connections_.find(key);
+            const auto encoded = result.value(QStringLiteral("metadata")).toString();
+            constexpr int maxBytes = 2 * 1024 * 1024;
+            if (!code.isEmpty() || it == connections_.end() ||
+                it->second->credential.value(QStringLiteral("token")).toString().toLatin1() != token ||
+                encoded.size() > 4 * ((maxBytes + 2) / 3)) {
+              callback({});
+              return;
+            }
+            auto decoded = QByteArray::fromBase64Encoding(encoded.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+            callback(decoded && decoded.decoded.size() <= maxBytes ? std::move(decoded.decoded) : QByteArray());
+          }, operation, parent);
 }
 void RoomClient::probeSeriesFollows(const QString &key) {
   if (!connected(key) || stopping_)
@@ -340,6 +424,8 @@ void RoomClient::provideSeriesResponse(const QString &key, quint64 epoch, const 
   request.setTransferTimeout(timeout);
   request.setPriority(QNetworkRequest::LowPriority);
   auto *reply = network_.get(request);
+  const auto span = TraceSpan::start("desktop.series.origin", true, event.value(QStringLiteral("traceparent")).toString().toLatin1());
+  traceHttp(reply, QStringLiteral("nyaa"), requestId, span);
   seriesMetadataJobs_.insert(requestId, reply);
   connect(reply, &QNetworkReply::readyRead, this, [reply] {
     if (reply->bytesAvailable() > maxResponse)
@@ -349,7 +435,7 @@ void RoomClient::provideSeriesResponse(const QString &key, quint64 epoch, const 
     if (reply->isRunning())
       reply->abort();
   });
-  connect(reply, &QNetworkReply::finished, this, [this, reply, key, epoch, requestId, metadata, failed] {
+  connect(reply, &QNetworkReply::finished, this, [this, reply, key, epoch, requestId, metadata, failed, span] {
     reply->deleteLater();
     const auto it = connections_.find(key);
     if (stopping_ || !seriesFallbackEnabled_ || it == connections_.end() || it->second->epoch != epoch ||
@@ -370,7 +456,11 @@ void RoomClient::provideSeriesResponse(const QString &key, quint64 epoch, const 
     deliver.setHeader(QNetworkRequest::ContentTypeHeader, metadata ? QStringLiteral("application/vnd.watchpair.torrent")
                                                                     : QStringLiteral("application/vnd.watchpair.nyaa"));
     deliver.setTransferTimeout(12000);
+    const auto submissionSpan = TraceSpan::start("desktop.series.submit", true, span.traceparent());
+    if (const auto header = submissionSpan.traceparent(); !header.isEmpty())
+      deliver.setRawHeader("traceparent", header);
     auto *submission = network_.post(deliver, reply->readAll());
+    traceHttp(submission, QStringLiteral("coordinator"), requestId, submissionSpan);
     seriesMetadataJobs_.insert(requestId, submission);
     connect(submission, &QNetworkReply::finished, this, [this, submission, requestId, failed] {
       submission->deleteLater();
@@ -561,6 +651,11 @@ void RoomClient::begin(const QString &key) {
   QNetworkRequest request(url);
   request.setRawHeader("X-WatchPair-Protocol", "2");
   request.setRawHeader("X-WatchPair-Series-Events", "1");
+  const auto socketSpan = TraceSpan::start("desktop.coordinator.websocket", true);
+  if (const auto header = socketSpan.traceparent(); !header.isEmpty()) {
+    request.setRawHeader("traceparent", header);
+    request.setRawHeader("X-WatchPair-Trace", "1");
+  }
   c.seriesPreferenceSupported = false;
   c.seriesAdvertised = seriesFallbackEnabled_;
   if (c.seriesAdvertised) {
@@ -569,7 +664,8 @@ void RoomClient::begin(const QString &key) {
   }
   request.setRawHeader("Authorization",
                        "Bearer " + c.credential.value(QStringLiteral("token")).toString().toLatin1());
-  connect(c.socket.get(), &QWebSocket::connected, this, [this, key, epoch] {
+  connect(c.socket.get(), &QWebSocket::connected, this, [this, key, epoch, socketSpan] {
+    socketSpan.end();
     if (!connections_.contains(key))
       return;
     auto &c = connection(key);
@@ -596,6 +692,8 @@ void RoomClient::begin(const QString &key) {
     c.online = false;
     c.fresh = false;
     const auto code = int(c.socket->closeCode());
+    emit trace(QStringLiteral("COORDINATOR_SOCKET_CLOSED"), {},
+               {{QStringLiteral("roomRef"), diagnosticRef(key)}, {QStringLiteral("closeCode"), code}});
     c.terminal = c.terminal || code == 4001 || code == 4003 || code == 4004;
     c.state = code == 4001   ? QStringLiteral("Open in another session. Reconnect to take over.")
               : code == 4003 ? QStringLiteral("Room access was revoked. Join with a new invite.")
@@ -606,17 +704,32 @@ void RoomClient::begin(const QString &key) {
     if (code == 4004)
       deleted(key);
   });
+  connect(c.socket.get(), &QWebSocket::sslErrors, this, [this, key, socketSpan](const QList<QSslError> &errors) {
+    auto fields = socketSpan.diagnosticFields();
+    fields.insert(QStringLiteral("roomRef"), diagnosticRef(key));
+    fields.insert(QStringLiteral("tlsErrors"), tlsErrorCodes(errors));
+    if (!errors.isEmpty())
+      socketSpan.attribute("watchpair.tls.error_code", int(errors.first().error()));
+    socketSpan.error("tls_certificate");
+    socketSpan.end();
+    emit trace(QStringLiteral("COORDINATOR_SOCKET_TLS"), {}, fields);
+  });
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
-  connect(c.socket.get(), &QWebSocket::errorOccurred, this, [this, key, epoch](QAbstractSocket::SocketError) {
+  connect(c.socket.get(), &QWebSocket::errorOccurred, this, [this, key, epoch, socketSpan](QAbstractSocket::SocketError error) {
 #else
   connect(c.socket.get(), qOverload<QAbstractSocket::SocketError>(&QWebSocket::error), this,
-          [this, key, epoch](QAbstractSocket::SocketError) {
+          [this, key, epoch, socketSpan](QAbstractSocket::SocketError error) {
 #endif
+    socketSpan.attribute("watchpair.qt.network_error", int(error));
+    socketSpan.error("socket_error");
+    socketSpan.end();
     if (!connections_.contains(key))
       return;
     auto &c = connection(key);
     if (c.epoch != epoch)
       return;
+    emit trace(QStringLiteral("COORDINATOR_SOCKET_ERROR"), {},
+               {{QStringLiteral("roomRef"), diagnosticRef(key)}, {QStringLiteral("networkError"), int(error)}});
     c.state = QStringLiteral("Connection failed. Checking coordinator access…");
     emit connectionChanged(key);
     refresh(key);

@@ -3,7 +3,13 @@ add_library(watchpair_local local_store.cpp local_store.h transfer_engine.cpp tr
   room_client.cpp room_client.h room_media.cpp room_media.h playback_controller.cpp playback_controller.h app_services.cpp app_services.h
   share_crypto.cpp share_crypto.h share_transport.cpp share_transport.h sharing_service.cpp sharing_service.h
   storage_manager.cpp storage_manager.h owned_storage.h lifecycle.cpp lifecycle.h profile_security.h
-  release_manager.cpp release_manager.h)
+  release_manager.cpp release_manager.h diagnostic_log.cpp diagnostic_log.h tracing.cpp tracing.h)
+option(WATCHPAIR_OTEL "Build the optional desktop OpenTelemetry pilot" OFF)
+if(WATCHPAIR_OTEL)
+  find_package(opentelemetry-cpp 1.30.0 EXACT CONFIG REQUIRED COMPONENTS sdk)
+  target_link_libraries(watchpair_local PRIVATE opentelemetry-cpp::trace)
+  target_compile_definitions(watchpair_local PRIVATE WATCHPAIR_OTEL)
+endif()
 target_compile_definitions(watchpair_local PRIVATE WATCHPAIR_UPDATE_PUBLIC_KEY="${WATCHPAIR_UPDATE_PUBLIC_KEY}")
 target_link_libraries(watchpair_local PUBLIC LibArchive::LibArchive)
 if(WIN32)
