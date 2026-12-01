@@ -1,0 +1,38 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+root=/usr/local/lib/watchpair-v2-cd
+state=/var/lib/watchpair-v2-cd
+rev=$(timeout 15 git ls-remote --exit-code https://github.com/Etaselia/watchpair.git refs/heads/main | cut -f1)
+[[ $rev =~ ^[a-f0-9]{40}$ ]]
+if [[ -f $state/revision && $(cat "$state/revision") == "$rev" ]] &&
+  [[ $(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' watchpair-v2-coordinator) == "$rev" ]] &&
+  [[ $(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' watchpair-v2-relay) == "$rev" ]]; then
+  exit 0
+fi
+run=$(curl --fail --silent --show-error --connect-timeout 8 --max-time 15 \
+  -H 'Accept: application/vnd.github+json' \
+  "https://api.github.com/repos/Etaselia/watchpair/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$rev&per_page=5" |
+  python3 -c '
+import json, sys
+rows = json.load(sys.stdin)["workflow_runs"]
+for run in rows:
+    if run["head_sha"] != sys.argv[1] or run["event"] != "push" or run["head_branch"] != "main":
+        continue
+    if run["status"] == "completed" and run["conclusion"] == "success":
+        print("%s/%s" % (run["id"], run["run_attempt"]))
+    break
+' "$rev")
+if [[ -z $run ]]; then exit 0; fi
+[[ $run =~ ^[0-9]+/[0-9]+$ ]]
+attempt="$rev $run"
+if [[ -f $state/last-attempt && $(cat "$state/last-attempt") == "$attempt" ]]; then exit 0; fi
+printf 'Attempting revision %s from successful CI run %s.\n' "$rev" "$run"
+result=0
+"$root/rollout" "$rev" || result=$?
+if (( result != 75 )); then
+  printf '%s\n' "$attempt" > "$state/last-attempt.next"
+  mv "$state/last-attempt.next" "$state/last-attempt"
+fi
+if (( result == 75 )); then exit 0; fi
+exit "$result"

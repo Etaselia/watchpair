@@ -1,0 +1,220 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+root=/usr/local/lib/watchpair-v2-cd
+state=/var/lib/watchpair-v2-cd
+base=/opt/watchpair-v2
+host=38-180-216-137.sslip.io
+coord=watchpair-v2-coordinator
+relay=watchpair-v2-relay
+rev=${1:-}
+[[ $# = 1 && $rev =~ ^[a-f0-9]{40}$ ]]
+tag="watchpair-v2:ci-$rev"
+suffix="-cd-${rev:0:12}"
+exec 9>>"$base/.coordinator-release.lock"
+flock -w 30 9
+work=$(mktemp -d "$state/rollout.XXXXXXXX")
+backup_name="$(basename -- "$work").sqlite"
+probe="$coord$suffix-probe"
+relay_probe="$relay$suffix-probe"
+smoke="watchpair$suffix-smoke"
+cutover=false
+success=false
+loaded=false
+
+inspect() { docker container inspect -f "$2" "$1"; }
+running() { [[ $(inspect "$1" '{{.State.Running}}') == true ]]; }
+wait_for() {
+  local test=$1; shift
+  for _ in {1..30}; do
+    if "$test" "$@"; then return 0; fi
+    sleep 0.5
+  done
+  return 1
+}
+health() {
+  timeout 4 docker exec "$1" node -e '
+    fetch(`http://127.0.0.1:${process.argv[1]}/health`,{signal:AbortSignal.timeout(1500)})
+      .then(async r=>{const h=await r.json();process.exit(r.ok&&h.ok&&h.protocol===2?0:1)})
+      .catch(()=>process.exit(1));' "$2" 2>/dev/null
+}
+check_public() {
+  local image=$1
+  timeout 75 docker run --rm -i --name "$smoke" --network host --add-host "$host:127.0.0.1" \
+    --memory 96m --memory-swap 96m --pids-limit 64 --read-only --cap-drop ALL \
+    --security-opt no-new-privileges:true "$image" node --input-type=module < "$root/smoke.mjs"
+}
+restore() {
+  local name=$1 old=$2 next=$3
+  if [[ $(inspect "$next" '{{.Name}}') == "/$name" ]]; then
+    docker stop --time 8 "$next" >/dev/null || true
+    docker rename "$next" "$name$suffix-next" || return 1
+  fi
+  if [[ $(inspect "$old" '{{.Name}}') != "/$name" ]]; then docker rename "$old" "$name" || return 1; fi
+  if ! running "$old"; then docker start "$old" >/dev/null || return 1; fi
+}
+finish() {
+  local rc=$? restored=0
+  trap - EXIT HUP INT TERM
+  set +e
+  if $cutover && ! $success; then
+    echo 'Verification failed. Restoring the previous coordinator and relay.' >&2
+    restore "$relay" "$old_relay" "$next_relay" || restored=1
+    restore "$coord" "$old_coord" "$next_coord" || restored=1
+    if (( restored == 0 )) && wait_for health "$old_coord" 8787 && wait_for health "$old_relay" 8788; then
+      docker rm -f "$smoke" >/dev/null 2>&1 || true
+      if check_public "$previous_image"; then
+        echo 'Rollback verified through the public room and relay routes.' >&2
+      else
+        echo 'Previous containers are running, but the public rollback check failed.' >&2
+      fi
+    else
+      echo 'Rollback requires operator attention. Previous containers and the database backup are retained.' >&2
+    fi
+    rc=1
+  fi
+  docker rm -f "$probe" "$relay_probe" "$smoke" >/dev/null 2>&1 || true
+  if ! $success; then
+    for service in "$coord" "$relay"; do
+      docker rm -f "$service$suffix-next" >/dev/null 2>&1 || true
+    done
+    if $loaded; then docker image rm "$tag" >/dev/null 2>&1 || true; fi
+  fi
+  # Discard only temporary compile layers carrying this rollout's build label.
+  while IFS= read -r layer; do
+    [[ $layer =~ ^[a-f0-9]{12,64}$ ]] && docker image rm "$layer" >/dev/null 2>&1 || true
+  done < <(docker image ls --quiet --filter dangling=true --filter "label=org.watchpair.vps-builder=$rev" | sort -u)
+  rm -f -- "$base/data/backups/$backup_name"
+  rm -rf -- "$work"
+  exit "$rc"
+}
+trap finish EXIT
+trap 'exit 1' HUP INT TERM
+
+old_coord=$(inspect "$coord" '{{.Id}}')
+old_relay=$(inspect "$relay" '{{.Id}}')
+running "$old_coord"
+running "$old_relay"
+previous_image=$(inspect "$old_coord" '{{.Image}}')
+coord_rev=$(inspect "$old_coord" '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+relay_rev=$(inspect "$old_relay" '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+if [[ $coord_rev == "$rev" && $relay_rev == "$rev" ]]; then
+  check_public "$previous_image"
+  printf '%s\n' "$rev" > "$work/revision"
+  mv "$work/revision" "$state/revision"
+  success=true
+  printf 'Revision %s is already live and verified.\n' "$rev"
+  exit 0
+fi
+for config in service.env coordinator-series.env; do
+  test "$(stat -c '%a:%U' "$base/$config")" = '600:root'
+done
+if [[ $(df -Pm "$state" | awk 'NR==2 {print $4}') -lt 420 ]]; then
+  echo 'Insufficient VPS disk space for the build and rollback.' >&2
+  exit 75
+fi
+source_archive="$work/source.tar.gz"
+if ! curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+  --connect-timeout 10 --max-time 60 --max-filesize 12000000 --retry 2 \
+  "https://codeload.github.com/Etaselia/watchpair/tar.gz/$rev" -o "$source_archive"; then exit 75; fi
+mkdir "$work/source"
+tar -xzf "$source_archive" --no-same-owner --strip-components=1 -C "$work/source" --wildcards \
+  '*/v2/.dockerignore' '*/v2/coordinator/package.json' '*/v2/coordinator/package-lock.json' \
+  '*/v2/coordinator/tsconfig.json' '*/v2/coordinator/src/*' '*/v2/deploy/Dockerfile'
+DOCKER_BUILDKIT=0 timeout 240 docker build --pull --force-rm --memory 224m --memory-swap 320m --cpu-quota 75000 \
+  --build-arg "WATCHPAIR_VPS_BUILD=$rev" --label "org.opencontainers.image.revision=$rev" \
+  -f "$work/source/v2/deploy/Dockerfile" -t "$tag" "$work/source/v2"
+loaded=true
+test "$(docker image inspect -f '{{.Os}}:{{.Architecture}}:{{.Config.User}}:{{index .Config.Labels "org.opencontainers.image.revision"}}' "$tag")" = "linux:amd64:node:$rev"
+test "$(df -Pm "$state" | awk 'NR==2 {print $4}')" -ge 120
+
+common=(--init --pids-limit 128 --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m
+  --security-opt no-new-privileges:true --cap-drop ALL --log-opt max-size=5m --log-opt max-file=2
+  --env-file "$base/service.env")
+coord_config=(--memory 192m --memory-swap 192m --env-file "$base/coordinator-series.env"
+  -e NODE_OPTIONS=--max-old-space-size=112 -e HOST=0.0.0.0 -e PORT=8787 -e WATCHPAIR_TRUST_PROXY=true
+  -e WATCHPAIR_DATABASE=/data/watchpair-v2.sqlite)
+relay_config=(--memory 160m --memory-swap 160m -e NODE_OPTIONS=--max-old-space-size=80
+  -e WATCHPAIR_RELAY_HOST=0.0.0.0 -e WATCHPAIR_RELAY_PORT=8788
+  -e WATCHPAIR_RELAY_INGRESS_BPS=2097152 -e WATCHPAIR_RELAY_EGRESS_BPS=2097152
+  -e WATCHPAIR_RELAY_CHANNEL_INGRESS_BPS=1048576 -e WATCHPAIR_RELAY_CHANNEL_EGRESS_BPS=1048576
+  -e WATCHPAIR_RELAY_BUFFER_BYTES=16777216 -e WATCHPAIR_RELAY_MAX_CHANNELS=128)
+create() {
+  local name=$1 port=$2; shift 2
+  docker create --name "$name" --network watchpair-net --restart unless-stopped "${common[@]}" \
+    --label "org.opencontainers.image.revision=$rev" --label org.watchpair.cd.managed=true \
+    --health-cmd "node -e 'fetch(\"http://127.0.0.1:$port/health\",{signal:AbortSignal.timeout(2000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'" \
+    --health-interval 30s --health-timeout 3s --health-start-period 5s --health-start-interval 1s --health-retries 3 "$@"
+}
+schema() {
+  python3 -c 'import sqlite3,sys; c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True); print(c.execute("PRAGMA user_version").fetchone()[0])' "$1"
+}
+docker exec "$old_coord" node dist/src/backup.js "/data/backups/$backup_name"
+install -m 600 "$base/data/backups/$backup_name" "$work/backup.sqlite"
+install -d -o 1000 -g 1000 -m 700 "$work/db"
+install -o 1000 -g 1000 -m 600 "$work/backup.sqlite" "$work/db/watchpair-v2.sqlite"
+previous_schema=$(schema "$work/backup.sqlite")
+docker run -d --name "$probe" --network none "${common[@]}" "${coord_config[@]}" \
+  --mount "type=bind,src=$work/db,dst=/data" "$tag" >/dev/null
+wait_for health "$probe" 8787
+docker stop --time 8 "$probe" >/dev/null
+if [[ $(schema "$work/db/watchpair-v2.sqlite") != "$previous_schema" ]]; then
+  echo 'The coordinator changes the room database schema. Deploy this migration with an operator rollback plan.' >&2
+  exit 75
+fi
+docker rm "$probe" >/dev/null
+docker run -d --name "$relay_probe" --network none "${common[@]}" "${relay_config[@]}" \
+  "$tag" node dist/src/relay-main.js >/dev/null
+wait_for health "$relay_probe" 8788
+docker stop --time 8 "$relay_probe" >/dev/null
+docker rm "$relay_probe" >/dev/null
+next_coord=$(create "$coord$suffix-next" 8787 "${coord_config[@]}" --mount "type=bind,src=$base/data,dst=/data" "$tag")
+next_relay=$(create "$relay$suffix-next" 8788 "${relay_config[@]}" "$tag" node dist/src/relay-main.js)
+mv "$work/backup.sqlite" "$state/rollback.sqlite"
+
+relay_idle() {
+  timeout 4 docker exec "$old_relay" node -e '
+    fetch("http://127.0.0.1:8788/health",{signal:AbortSignal.timeout(1500)})
+      .then(async r=>{const h=await r.json();process.exit(r.ok&&!h.incomingBytes&&!h.bufferedBytes?0:1)})
+      .catch(()=>process.exit(1));' 2>/dev/null
+}
+if ! wait_for relay_idle; then
+  echo 'Relay traffic is active. The staged deployment was deferred.' >&2
+  exit 75
+fi
+if [[ $(timeout 12 git ls-remote https://github.com/Etaselia/watchpair.git refs/heads/main | cut -f1) != "$rev" ]]; then
+  echo 'Main advanced while the image was staging. Waiting for the newer revision to pass CI.'
+  exit 75
+fi
+switch() {
+  local name=$1 old=$2 new=$3 port=$4
+  local started
+  started=$(date +%s%3N)
+  docker stop --time 10 "$old" >/dev/null
+  docker rename "$old" "$name$suffix-before"
+  docker rename "$new" "$name"
+  docker start "$new" >/dev/null
+  wait_for health "$new" "$port"
+  printf '%s reached readiness after %s ms.\n' "$name" "$(($(date +%s%3N) - started))"
+}
+cutover=true
+switch "$relay" "$old_relay" "$next_relay" 8788
+switch "$coord" "$old_coord" "$next_coord" 8787
+check_public "$tag"
+success=true
+printf '%s\n' "$rev" > "$work/revision"
+mv "$work/revision" "$state/revision"
+
+# Keep the previous pair and prune only rollback containers owned by this deployer.
+for pair in "$coord:$old_coord" "$relay:$old_relay"; do
+  service=${pair%%:*} previous=${pair#*:}
+  retained="$service-cd-rollback"
+  if docker container inspect "$retained" >/dev/null 2>&1; then
+    stale=$(inspect "$retained" '{{.Config.Image}}')
+    if [[ $(inspect "$retained" '{{.State.Status}}') == exited ]] && docker rm "$retained" >/dev/null; then
+      if [[ $stale =~ ^watchpair-v2:ci-[a-f0-9]{40}$ ]]; then docker image rm "$stale" >/dev/null 2>&1 || true; fi
+    fi
+  fi
+  docker rename "$previous" "$retained" || echo "Retained $service under its pre-cutover name." >&2
+done
+printf 'Deployed and verified WatchPair revision %s.\n' "$rev"
