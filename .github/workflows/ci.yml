@@ -51,6 +51,11 @@ jobs:
         run: npm test --prefix v2/coordinator
       - name: Test release and series tools
         run: python3 -m unittest discover -s v2/scripts -p 'test_*.py'
+      - name: Check VPS rollout scripts
+        run: |
+          bash -n v2/deploy/vps-ci-poll
+          bash -n v2/deploy/vps-ci-rollout
+          node --check v2/deploy/vps-ci-smoke.mjs
 
   docker:
     name: Docker build
