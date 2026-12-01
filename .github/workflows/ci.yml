@@ -132,7 +132,7 @@ jobs:
         shell: pwsh
         env:
           WATCHPAIR_MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
-          QT_QPA_PLATFORM: offscreen
+          QT_QPA_PLATFORM: windows
         run: |
           $ErrorActionPreference = 'Stop'
           $sourceName = 'mingw-w64-libtorrent-rasterbar-2.1.2-1.src.tar.zst'
@@ -140,6 +140,26 @@ jobs:
           Invoke-WebRequest "https://repo.msys2.org/mingw/sources/$sourceName" -OutFile $sourceArchive
           ./v2/scripts/build-libtorrent-matched.ps1 -MsysRoot $env:WATCHPAIR_MSYS2_ROOT -SourceArchive $sourceArchive
           ./v2/scripts/build-windows.ps1 -MsysRoot $env:WATCHPAIR_MSYS2_ROOT -RunTests
+      - name: Capture failed Windows Qt tests
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WATCHPAIR_MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $build = 'outputs/v2/app-windows'
+          $failures = Join-Path $build 'Testing/Temporary/LastTestsFailed.log'
+          if (-not (Test-Path -LiteralPath $failures)) { exit 0 }
+          $env:Path = "$(Join-Path $env:WATCHPAIR_MSYS2_ROOT 'ucrt64/bin');$env:Path"
+          foreach ($case in @('player-surface', 'torrent-defaults')) {
+            if (-not (Select-String -LiteralPath $failures -SimpleMatch ":$case" -Quiet)) { continue }
+            $env:QT_QPA_PLATFORM = if ($case -eq 'player-surface') { 'windows' } else { 'offscreen' }
+            $exe = if ($case -eq 'player-surface') { 'player-surface-tests.exe' } else { 'torrent-default-tests.exe' }
+            $log = Join-Path $env:RUNNER_TEMP "$case.txt"
+            $test = Start-Process -FilePath (Join-Path $build "desktop/$exe") -ArgumentList "-o `"$log,txt`"" -PassThru
+            if (-not $test.WaitForExit(120000)) { Stop-Process -Id $test.Id }
+            if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log }
+          }
+          exit 0
       - name: Install the Linux toolchain
         if: runner.os == 'Linux'
         run: |
