@@ -22,7 +22,8 @@ const MAX_ALTERNATE_DISMISSALS = 32;
 const MAX_FOLLOWS = 16;
 const MAX_ROOM_RULES = 128;
 const QUEUE_APPEND_ERRORS = new Set(['SOURCE_LIMIT', 'QUEUE_LIMIT', 'MANIFEST_LIMIT', 'SOURCE_CONFLICT', 'MANIFEST_CHANGED']);
-const SHARE_PROVIDERS = new Set(['nyaa.si', 'www.nyaa.si', 'myanimelist.net', 'www.myanimelist.net']);
+const MAL_HOSTS = new Set(['myanimelist.net', 'www.myanimelist.net']);
+const NYAA_HOSTS = new Set(['nyaa.si', 'www.nyaa.si']);
 const UNKNOWN_FINALE = 'MyAnimeList marks this entry finished but has no episode total. Confirm the last episode to continue.';
 const CATALOG_UNAVAILABLE = 'MyAnimeList is temporarily unavailable. The last known schedule is still in use.';
 const WAITING_FOR_FINALE = 'Reached the current MyAnimeList episode total. Waiting for the catalog to confirm the finale.';
@@ -44,9 +45,9 @@ function inputParts(input: string) {
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(input)) return { title: input };
   let url: URL;
   try { url = new URL(input); } catch { throw new DomainError('SERIES_LINK', 'Use a MyAnimeList anime page or a Nyaa release link.', 400); }
-  const valid = url.protocol === 'https:' && SHARE_PROVIDERS.has(url.hostname) && !url.port && !url.username && !url.password;
-  const mal = valid && url.hostname.endsWith('myanimelist.net') ? /^\/anime\/(\d{1,9})(?:\/[^/]+)?\/?$/.exec(url.pathname) : null;
-  const nyaa = valid && url.hostname.endsWith('nyaa.si') ? /^\/view\/(\d{1,12})\/?$/.exec(url.pathname) : null;
+  const valid = url.protocol === 'https:' && !url.port && !url.username && !url.password;
+  const mal = valid && MAL_HOSTS.has(url.hostname) ? /^\/anime\/(\d{1,9})(?:\/[^/]+)?\/?$/.exec(url.pathname) : null;
+  const nyaa = valid && NYAA_HOSTS.has(url.hostname) ? /^\/view\/(\d{1,12})\/?$/.exec(url.pathname) : null;
   if (mal && Number(mal[1]) > 0) return { malId: Number(mal[1]) };
   if (nyaa && Number(nyaa[1]) > 0) return { listingId: Number(nyaa[1]) };
   throw new DomainError('SERIES_LINK', 'Use a MyAnimeList anime page or a Nyaa release link.', 400);

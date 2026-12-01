@@ -14,12 +14,16 @@ test('separate relay forwards opaque frames, bounds queues and rejects unauthori
     const frame=randomBytes(2048),headers={authorization:`Bearer ${a}`,'content-type':'application/octet-stream'};
     assert.equal((await app.inject({method:'POST',url:'/v2/relay/send',headers,payload:frame})).statusCode,202);
     assert.equal((await app.inject({method:'POST',url:'/v2/relay/send',headers,payload:frame})).statusCode,429);
-    assert.equal((await app.inject({url:'/v2/relay/receive',headers:{authorization:'Bearer invalid'}})).statusCode,401);
+    const invalid = await app.inject({url:'/v2/relay/receive',headers:{authorization:'Bearer invalid'}});
+    assert.equal(invalid.statusCode,401);
+    assert.equal(invalid.headers['x-ratelimit-limit'],'2400');
     const received=await app.inject({url:'/v2/relay/receive',headers:{authorization:`Bearer ${b}`}});assert.equal(received.statusCode,200);assert.deepEqual(received.rawPayload,frame);
     const pending=app.inject({url:'/v2/relay/receive',headers:{authorization:`Bearer ${b}`}});await new Promise(resolve=>setTimeout(resolve,20));
     assert.equal((await app.inject({method:'POST',url:'/v2/relay/send',headers,payload:frame})).statusCode,202);assert.deepEqual((await pending).rawPayload,frame);
     assert.equal((await app.inject({method:'POST',url:'/v2/relay/send',headers:{authorization:`Bearer ${foreign}`,'content-type':'application/octet-stream'},payload:frame})).statusCode,202);
-    const health=(await app.inject('/health')).json();assert.equal(health.bufferedBytes,frame.length);
+    const health=await app.inject('/health');
+    assert.equal(health.headers['x-ratelimit-limit'],undefined);
+    assert.equal(health.json().bufferedBytes,frame.length);
   }finally{await app.close();}
 });
 

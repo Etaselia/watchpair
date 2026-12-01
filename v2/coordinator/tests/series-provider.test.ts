@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { startTracing } from '../src/tracing.js';
 import {
   createSeriesProvider, episodeSearchTerms, parseNyaaListing, parseNyaaRss, parseSeriesTitle,
-  releaseMatches, SeriesProviderError, verifySeriesMetainfo, type SeriesListing,
+  releaseMatches, seriesTitleParts, SeriesProviderError, verifySeriesMetainfo, type SeriesListing,
 } from '../src/series-provider.js';
 
 const title = '[DKB] Kusuriya no Hitorigoto - S03E07 [1080p][HEVC x265 10bit][Multi-Subs][weekly]';
@@ -66,6 +66,12 @@ test('does not guess from batch, recap, fractional or multiple-number release na
   }
 });
 
+test('splits a terminal alternate title after earlier parentheses', () => {
+  assert.deepEqual(seriesTitleParts('A Title (Season 2)   (English Name)'),
+    { primary: 'A Title (Season 2)', alternate: 'English Name' });
+  assert.deepEqual(seriesTitleParts('A Title (2026)'), { primary: 'A Title (2026)', alternate: undefined });
+});
+
 test('reads only bounded canonical RSS fields and keeps multiple distinct hashes for review', () => {
   const first = 'a'.repeat(40), second = 'b'.repeat(40);
   const rows = parseNyaaRss(rss(rssEntry(first, title.replace(' no ', ' &amp; ')) + rssEntry(second)));
@@ -73,6 +79,7 @@ test('reads only bounded canonical RSS fields and keeps multiple distinct hashes
   assert.deepEqual(rows[0], { id, title: title.replace(' no ', ' & '), infoHash: first, publishedAt, seeders: 12 });
   assert.equal(rows[1]?.infoHash, second);
   assert.deepEqual(parseNyaaRss(rss('')), []);
+  assert.deepEqual(parseNyaaRss(rss('<!-- editorial note -->' + rssEntry(first))), parseNyaaRss(rss(rssEntry(first))));
   assert.throws(() => parseNyaaRss(rss(rssEntry(first).replace('nyaa.si/view', 'example.invalid/view'))), /invalid RSS feed/);
 });
 
@@ -94,6 +101,7 @@ test('looks up a canonical view with a public uploader and restricts anchors to 
     infoHash: hash, publishedAt, uploader: 'DKB' });
   assert.equal(parseNyaaListing(html.replace('<a href="/user/DKB" title="User">DKB</a>', 'Anonymous'), id).uploader, undefined);
   assert.throws(() => parseNyaaListing(html.replace('/?c=1_2', '/?c=3_1'), id), /translated anime/);
+  assert.throws(() => parseNyaaListing(html.replace('Kusuriya', '&lt;em&gt;Kusuriya&lt;/em&gt;'), id), /translated anime/);
 });
 
 test('records an upstream 504 without retaining the release query or headers', async () => {
@@ -232,7 +240,7 @@ test('handles provider backoff and unknown schedule values without leaking reque
   let now = 1_800_000_000_000, attempts = 0;
   const provider = createSeriesProvider('synthetic_client_abcdef', { now: () => now, fetch: async input => {
     attempts++;
-    if (String(input).startsWith('https://nyaa.si')) return new Response('ignore this body', { status: 429, headers: { 'Retry-After': '16' } });
+    if (new URL(String(input)).origin === 'https://nyaa.si') return new Response('ignore this body', { status: 429, headers: { 'Retry-After': '16' } });
     return Response.json({ ...catalogEntry, num_episodes: 0, broadcast: { day_of_the_week: 'other', start_time: null } });
   } });
   const row = await provider.catalog(catalogEntry.id);

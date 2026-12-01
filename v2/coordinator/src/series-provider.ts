@@ -59,9 +59,12 @@ const EPISODE_PATTERNS: [SeriesRelease['style'], RegExp][] = [
 function normalize(value: string) { return value.normalize('NFC').toLowerCase().trim().replace(/\s+/gu, ' '); }
 
 export function seriesTitleParts(value: string) {
-  const match = /^(.+?)\s+\(([^()]+)\)$/u.exec(value);
-  return match?.[2] && /\p{L}/u.test(match[2]) ? { primary: match[1]!, alternate: match[2] }
-    : { primary: value, alternate: undefined };
+  const open = value.lastIndexOf('(');
+  if (open > 1 && value.endsWith(')') && /\s/u.test(value[open - 1]!)) {
+    const primary = value.slice(0, open).trimEnd(), alternate = value.slice(open + 1, -1);
+    if (primary && !alternate.includes(')') && /\p{L}/u.test(alternate)) return { primary, alternate };
+  }
+  return { primary: value, alternate: undefined };
 }
 
 export function parseSeriesTitle(title: string): SeriesRelease | null {
@@ -157,11 +160,12 @@ function entityText(value: string, html = false) {
 }
 
 const RSS_FIELDS = new Set(['title', 'guid', 'pubDate', 'nyaa:infoHash', 'nyaa:seeders']);
+const XML_DELIMITERS = [['<!--', '-->'], ['<![CDATA[', ']]>'], ['<?xml', '?>']] as const;
 
 // Read only the RFC 822 timestamp and known scalar fields from Nyaa's RSS layout.
 // Processing instructions, DTDs and entities other than XML literals are never evaluated.
 export function parseNyaaRss(xml: string): SeriesListing[] {
-  const token = /<!--[^]*?-->|<!\[CDATA\[[^]*?\]\]>|<\?xml(?:\s+[^<>]*)?\?>|<\/(?<close>[A-Za-z_][\w:.-]*)\s*>|<(?<open>[A-Za-z_][\w:.-]*)(?:\s+[A-Za-z_][\w:.-]*\s*=\s*(?:"[^"<]*"|'[^'<]*'))*\s*(?<self>\/?)>|[^<]+/gy;
+  const token = /<\/(?<close>[A-Za-z_][\w:.-]*)\s*>|<(?<open>[A-Za-z_][\w:.-]*)(?:\s+[A-Za-z_][\w:.-]*\s*=\s*(?:"[^"<]*"|'[^'<]*'))*\s*(?<self>\/?)>|[^<]+/gy;
   const stack: string[] = [], result: SeriesListing[] = [];
   let offset = 0, root = false, channel = false, items = 0;
   let row: Map<string, string> | null = null;
@@ -179,11 +183,24 @@ export function parseNyaaRss(xml: string): SeriesListing[] {
     row = null;
   }
   while (offset < xml.length) {
-    const match = token.exec(xml);
-    if (!match || match.index !== offset) invalid();
-    offset = token.lastIndex;
-    const { open, close: closing, self } = match.groups ?? {};
-    const raw = match[0];
+    const delimiter = XML_DELIMITERS.find(([prefix]) => xml.startsWith(prefix, offset));
+    let raw: string, groups: Record<string, string> | undefined;
+    if (delimiter) {
+      const [prefix, suffix] = delimiter;
+      const start = offset + prefix.length, end = xml.indexOf(suffix, start);
+      if (end < 0) invalid();
+      if (prefix === '<?xml' && end > start && (!/\s/u.test(xml[start]!) || /[<>]/u.test(xml.slice(start, end)))) invalid();
+      raw = xml.slice(offset, end + suffix.length);
+      offset = end + suffix.length;
+    } else {
+      token.lastIndex = offset;
+      const match = token.exec(xml);
+      if (!match) invalid();
+      raw = match[0];
+      groups = match.groups;
+      offset = token.lastIndex;
+    }
+    const { open, close: closing, self } = groups ?? {};
     if (closing) { close(closing); continue; }
     if (open) {
       if (stack.length === 0) {
@@ -232,12 +249,12 @@ export function parseNyaaListing(html: string, id: number): SeriesListing {
   const footer = /<div\b[^<>]*\bclass\s*=\s*["']panel-footer clearfix["']/i.exec(fields);
   if (!end || !footer) throw new SeriesProviderError('The Nyaa listing could not be read.');
   const panel = fields.slice(0, footer.index);
-  const title = entityText(details.slice(0, end.index).replace(/<[^<>]*>/g, '').trim(), true).trim();
+  const title = entityText(details.slice(0, end.index).trim(), true).trim();
   const category = /\bhref\s*=\s*["'](?:https:\/\/nyaa\.si)?\/\?c=1_2["']/i.test(panel);
   const hash = /\bInfo hash:\s*<\/div>\s*<div\b[^>]*>\s*<kbd>\s*([a-f0-9]{40}|[a-f0-9]{64})\s*<\/kbd>/i.exec(panel)?.[1]?.toLowerCase();
   const seconds = Number(/\bdata-timestamp\s*=\s*["'](\d{1,12})["']/i.exec(panel)?.[1]);
   const submitter = /\bSubmitter:\s*<\/div>\s*<div\b[^>]*>\s*<a\b[^>]*\bhref\s*=\s*["'](?:https:\/\/nyaa\.si)?\/user\/([a-z0-9_-]{1,64})["']/i.exec(panel)?.[1];
-  if (!validId(id) || !category || !safeTitle(title) || !hash || !validId(seconds)) {
+  if (!validId(id) || !category || !safeTitle(title) || /[<>]/u.test(title) || !hash || !validId(seconds)) {
     throw new SeriesProviderError('Use a recognized translated anime listing from Nyaa.', 422);
   }
   return { id, title, infoHash: hash, publishedAt: seconds * 1000, ...(submitter ? { uploader: submitter } : {}) };

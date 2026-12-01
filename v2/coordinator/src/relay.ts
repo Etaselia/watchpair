@@ -1,4 +1,5 @@
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
+import rateLimit from '@fastify/rate-limit';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { Readable, Transform } from 'node:stream';
@@ -66,6 +67,10 @@ export async function buildRelay(key: Buffer, options: RelayOptions = {}) {
   const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024, requestTimeout: 0 });
   app.server.maxConnections = 256;
   app.server.headersTimeout = 15000;
+  // Limit admission before validating tickets or reserving body memory. Allow
+  // bursts from a shared proxy, where all relay clients can have the same IP.
+  await app.register(rateLimit, { global: false, max: 2400, timeWindow: '10 seconds', cache: 4096 });
+  const limitAdmission = app.rateLimit().bind(app);
   const channels = new Map<string, Channel>();
   const tickets = new WeakMap<FastifyRequest, Ticket>();
   const reservations = new WeakMap<FastifyRequest, () => void>();
@@ -113,6 +118,7 @@ export async function buildRelay(key: Buffer, options: RelayOptions = {}) {
   };
   app.addHook('onRequest', async (request, reply) => {
     if (!request.url.startsWith('/v2/relay/')) return;
+    await limitAdmission(request, reply);
     let ticket: Ticket;
     try {
       if (!request.headers.authorization?.startsWith('Bearer ')) throw new Error();
@@ -158,7 +164,9 @@ export async function buildRelay(key: Buffer, options: RelayOptions = {}) {
     return payload.pipe(transform);
   });
   app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_request, body, done) => done(null, body));
-  app.setErrorHandler((_error, _request, reply) => reply.code(400).send({ error: 'The relay request could not be accepted.' }));
+  app.setErrorHandler((error, _request, reply) => error instanceof Error && 'statusCode' in error && error.statusCode === 429
+    ? reply.code(429).send({ error: 'Too many relay requests.' })
+    : reply.code(400).send({ error: 'The relay request could not be accepted.' }));
   app.get('/health', async () => ({ ok: true, protocol: 2, bufferedBytes: buffered, incomingBytes: incoming }));
   app.post('/v2/relay/send', async (request, reply) => {
     const ticket = tickets.get(request)!;
