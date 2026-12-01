@@ -42,22 +42,15 @@ jobs:
         with:
           node-version: 24
           cache: npm
+          cache-dependency-path: v2/coordinator/package-lock.json
       - name: Install dependencies
-        run: npm ci --no-audit --no-fund
-      - name: Audit shipped dependencies
-        run: |
-          npm audit --omit=dev
-          npx --yes pnpm@10.34.5 --dir companion audit --prod
-      - name: Lint, typecheck, and unit tests
-        run: npm run check
-      - name: Production build and integration tests
-        run: npm test
-      - name: Upload companion bundle
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: watchpair-companion
-          path: public/watchpair-companion.zip
-          if-no-files-found: error
+        run: npm ci --prefix v2/coordinator --no-audit --no-fund
+      - name: Audit coordinator runtime dependencies
+        run: npm audit --prefix v2/coordinator --omit=dev
+      - name: Build and test the coordinator
+        run: npm test --prefix v2/coordinator
+      - name: Test release and series tools
+        run: python3 -m unittest discover -s v2/scripts -p 'test_*.py'
 
   docker:
     name: Docker build
@@ -67,22 +60,23 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - name: Build production image
+      - name: Build coordinator and relay image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
-          context: .
+          context: v2
+          file: v2/deploy/Dockerfile
           load: true
           push: false
-          tags: watchpair:ci
-          build-args: VCS_REF=${{ github.sha }}
+          tags: watchpair-v2:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Smoke-test production image
         shell: bash
         run: |
           docker run --detach --name watchpair-ci \
-            --publish 127.0.0.1:3000:3000 \
-            watchpair:ci
+            --env HOST=0.0.0.0 --env WATCHPAIR_DATABASE=/data/watchpair-v2.sqlite \
+            --publish 127.0.0.1:8787:8787 \
+            watchpair-v2:ci
 
           cleanup() {
             docker logs watchpair-ci
@@ -92,7 +86,7 @@ jobs:
 
           for attempt in {1..30}; do
             if curl --fail --silent --show-error \
-              http://127.0.0.1:3000/api/health; then
+              http://127.0.0.1:8787/health; then
               exit 0
             fi
             sleep 1
@@ -109,57 +103,56 @@ jobs:
         include:
           - os: windows-latest
             label: Windows
-            build: npx electron-builder --dir --win --x64
-            executable: dist/desktop/win-unpacked/WatchPair Companion.exe
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             label: Linux
-            build: npx electron-builder --dir --linux --x64
-            executable: dist/desktop/linux-unpacked/watchpair-companion
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
           cache: npm
-      - name: Install dependencies
-        run: npm ci --no-audit --no-fund
-      - name: Exercise development client
+          cache-dependency-path: v2/coordinator/package-lock.json
+      - name: Install coordinator test dependencies
+        run: npm ci --prefix v2/coordinator --no-audit --no-fund
+      - name: Install the MSYS2 UCRT64 toolchain
         if: runner.os == 'Windows'
-        run: npm run test:desktop:e2e
-      - name: Exercise development client
-        if: runner.os == 'Linux'
-        run: xvfb-run --auto-servernum npm run test:desktop:e2e
-      - name: Exercise room file picker
-        if: runner.os == 'Windows'
-        run: npm run test:room:e2e
-      - name: Exercise room file picker
-        if: runner.os == 'Linux'
-        run: xvfb-run --auto-servernum npm run test:room:e2e
-      - name: Exercise Windows media paths and download recovery
-        if: runner.os == 'Windows'
-        run: |
-          node --test tests/agent-library-api.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test --test-name-pattern="long Windows" tests/hls-playback.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test tests/torrent-file-selection.test.mjs
-      - name: Package desktop client
-        run: ${{ matrix.build }}
-      - name: Exercise packaged client
+        id: msys2
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: UCRT64
+          update: true
+          pacboy: >-
+            gcc:p cmake:p ninja:p pkgconf:p libarchive:p
+            qt6-base:p qt6-websockets:p qt6-svg:p mpv:p
+            libtorrent-rasterbar:p curl:p openssl:p
+      - name: Build and test the Windows client
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          WATCHPAIR_MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+          QT_QPA_PLATFORM: offscreen
         run: |
-          $env:WATCHPAIR_DESKTOP_EXECUTABLE = "${{ matrix.executable }}"
-          node tests/desktop-e2e.mjs
-      - name: Exercise packaged client
+          $ErrorActionPreference = 'Stop'
+          $sourceName = 'mingw-w64-libtorrent-rasterbar-2.1.2-1.src.tar.zst'
+          $sourceArchive = Join-Path $env:RUNNER_TEMP $sourceName
+          Invoke-WebRequest "https://repo.msys2.org/mingw/sources/$sourceName" -OutFile $sourceArchive
+          ./v2/scripts/build-libtorrent-matched.ps1 -MsysRoot $env:WATCHPAIR_MSYS2_ROOT -SourceArchive $sourceArchive
+          ./v2/scripts/build-windows.ps1 -MsysRoot $env:WATCHPAIR_MSYS2_ROOT -RunTests
+      - name: Install the Linux toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config qt6-base-dev libqt6opengl6-dev \
+            qt6-websockets-dev libqt6sql6-sqlite libmpv-dev libtorrent-rasterbar-dev \
+            libssl-dev libcurl4-openssl-dev libarchive-dev libgl1-mesa-dri ffmpeg xvfb xauth
+      - name: Build and test the Linux client
         if: runner.os == 'Linux'
         env:
-          WATCHPAIR_DESKTOP_EXECUTABLE: ${{ matrix.executable }}
-        run: xvfb-run --auto-servernum node tests/desktop-e2e.mjs
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: watchpair-desktop-${{ runner.os }}
-          path: dist/desktop/*-unpacked
-          if-no-files-found: error
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          export WATCHPAIR_MEDIA_FIXTURES="$RUNNER_TEMP/watchpair-media"
+          python3 v2/scripts/generate-media-fixtures.py "$WATCHPAIR_MEDIA_FIXTURES"
+          xvfb-run --auto-servernum bash v2/scripts/build-linux.sh --desktop-tests

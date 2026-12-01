@@ -1,45 +1,23 @@
 # Contributing to WatchPair
 
-## Setup
-
-Use Node.js 24 and install dependencies with `npm ci`. The install configures the tracked hooks in `.githooks`; run `npm run hooks:install` if hooks were skipped.
+The active desktop, coordinator and relay live under `v2/`. Follow the [build guide](v2/README.md) to set up Qt, libmpv, libtorrent and the other native dependencies for your platform. Node.js 24 and Python 3 are used for coordinator and tooling tests.
 
 ## Before opening a pull request
 
-Run:
+Install coordinator dependencies and run its tests and the release-tool tests from the repository root.
 
-```bash
-npm run check
-npm test
-npm run test:desktop:e2e
-npm run test:room:e2e
-docker build -t watchpair:test .
-npm audit --omit=dev
-npx --yes pnpm@10.34.5 --dir companion audit --prod
+```sh
+npm ci --prefix v2/coordinator
+npm test --prefix v2/coordinator
+python -m unittest discover -s v2/scripts -p 'test_*.py'
 ```
 
-The pre-commit hook runs lint, type checking, and the fast unit suite. The pre-push hook runs the production build and all integration tests. CI repeats both, exercises development and packaged Electron clients on Windows and Linux, and verifies the production Docker image.
+For changes to the desktop, run the native suite on the affected platforms using the [verification commands](v2/README.md#verify). GitHub checks the native Windows and Linux builds, the coordinator tests and runtime dependencies, the coordinator container, and committed secrets.
 
-Audit both lockfiles: desktop builds use the root npm tree, while the portable companion ZIP
-ships `companion/pnpm-lock.yaml`. Use the companion's pinned pnpm version when refreshing it
-so its `ip` security override is preserved. CI checks both production dependency trees.
-
-As of 2026-10-22, the full root audit also reports two upstream advisories without published
-patched versions: [braces](https://github.com/advisories/GHSA-vfj7-8cjw-p6xm) in build/lint glob
-processing and [sprintf-js](https://github.com/advisories/GHSA-hp3w-g68c-fv3c) in Electron's
-build-time download/proxy logging. These propagate to multiple development dependencies;
-they are not present in the companion production dependency audit. Do not use `npm audit fix
---force` to resolve them: its proposed downgrades cross supported framework/builder versions.
-Recheck upstream fixes during dependency maintenance and review any change that exposes these
-tools to untrusted patterns or format strings.
+If you use the tracked Git hooks, run `npm run hooks:install` once. The commit hook checks the staged diff, and the push hook runs the coordinator test suite when present in the checkout.
 
 ## Commits and releases
 
-Use Conventional Commit subjects so release notes and semantic versions remain useful:
+Use Conventional Commit subjects for pull requests, such as `fix: preserve the selected subtitle` or `feat: improve queue navigation`. Changes enter `main` through squash-merged pull requests after the required checks pass.
 
-- `fix:` for bug fixes
-- `feat:` for features
-- `feat!:` or a `BREAKING CHANGE:` footer for breaking changes
-- `docs:`, `test:`, `build:`, and `chore:` for non-release maintenance
-
-Changes enter `main` through squash-merged pull requests after the required checks pass. Release Please maintains a release pull request. Merging that pull request creates the GitHub release, publishes Windows and Linux companion installers plus updater metadata, retains the transitional ZIP, and pushes multi-platform images to GHCR. Major and minor releases are deployed during the 04:07 Europe/Vienna maintenance window; an explicitly approved `Deploy VPS` workflow dispatch can deploy a released version earlier.
+Publishing a release and switching the coordinator are operator actions. Follow the [distribution procedure](v2/DISTRIBUTION.md) for signing, platform checks, and corresponding source, and the [VPS rollout guide](v2/deploy/VPS-ROLLOUT.md) for deployment. Keep release signing keys and production environment settings outside the repository.

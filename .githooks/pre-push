@@ -1,5 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-echo "Running the full WatchPair test suite..."
-npm test
+if [ -f v2/coordinator/package.json ]; then
+  echo "Running the WatchPair coordinator tests..."
+  npm test --prefix v2/coordinator
+fi
