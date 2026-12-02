@@ -99,18 +99,10 @@ jobs:
 
           exit 1
 
-  desktop:
-    name: Desktop client (${{ matrix.label }})
+  desktop-windows:
+    name: Desktop client (Windows)
     needs: verify
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            label: Windows
-          - os: ubuntu-24.04
-            label: Linux
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -122,7 +114,6 @@ jobs:
       - name: Install coordinator test dependencies
         run: npm ci --prefix v2/coordinator --no-audit --no-fund
       - name: Install the MSYS2 UCRT64 toolchain
-        if: runner.os == 'Windows'
         id: msys2
         uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         with:
@@ -133,7 +124,6 @@ jobs:
             qt6-base:p qt6-websockets:p qt6-svg:p mpv:p
             libtorrent-rasterbar:p curl:p openssl:p
       - name: Build and test the Windows client
-        if: runner.os == 'Windows'
         shell: pwsh
         env:
           WATCHPAIR_MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
@@ -146,7 +136,7 @@ jobs:
           ./v2/scripts/build-libtorrent-matched.ps1 -MsysRoot $env:WATCHPAIR_MSYS2_ROOT -SourceArchive $sourceArchive
           ./v2/scripts/build-windows.ps1 -MsysRoot $env:WATCHPAIR_MSYS2_ROOT -RunTests
       - name: Capture failed Windows Qt tests
-        if: failure() && runner.os == 'Windows'
+        if: failure()
         shell: pwsh
         run: |
           $build = 'outputs/v2/app-windows'
@@ -158,8 +148,22 @@ jobs:
             if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log }
           }
           exit 0
+
+  desktop-linux:
+    name: Desktop client (Linux)
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: v2/coordinator/package-lock.json
+      - name: Install coordinator test dependencies
+        run: npm ci --prefix v2/coordinator --no-audit --no-fund
       - name: Install the Linux toolchain
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -167,7 +171,6 @@ jobs:
             qt6-websockets-dev libqt6sql6-sqlite libmpv-dev libtorrent-rasterbar-dev \
             libssl-dev libcurl4-openssl-dev libarchive-dev libgl1-mesa-dri ffmpeg xvfb xauth
       - name: Build and test the Linux client
-        if: runner.os == 'Linux'
         env:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: |
