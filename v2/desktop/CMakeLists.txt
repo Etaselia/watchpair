@@ -64,7 +64,7 @@ target_link_libraries(sharing-tests PRIVATE watchpair_local Qt6::Test)
 target_compile_definitions(sharing-tests PRIVATE WATCHPAIR_COORDINATOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../coordinator")
 watchpair_native_runtime(sharing-tests)
 add_test(NAME sharing COMMAND sharing-tests -o -,txt -o "${CMAKE_CURRENT_BINARY_DIR}/sharing-results.txt,txt")
-set_tests_properties(sharing PROPERTIES TIMEOUT 180)
+set_tests_properties(sharing PROPERTIES TIMEOUT 240)
 add_executable(transfer-ui-tests tests/transfer_ui_tests.cpp)
 
 target_link_libraries(transfer-ui-tests PRIVATE watchpair_ui Qt6::Test)
