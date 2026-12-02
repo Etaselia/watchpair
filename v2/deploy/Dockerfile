@@ -1,5 +1,7 @@
 ARG NODE_IMAGE=node:24.22.3-bookworm-slim
 FROM ${NODE_IMAGE} AS build
+ARG WATCHPAIR_VPS_BUILD
+LABEL org.watchpair.vps-builder=${WATCHPAIR_VPS_BUILD}
 WORKDIR /app
 COPY coordinator/package.json coordinator/package-lock.json ./
 RUN npm ci

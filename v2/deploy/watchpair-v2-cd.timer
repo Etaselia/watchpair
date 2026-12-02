@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for a CI-verified WatchPair 2 revision
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=3min
+AccuracySec=15s
+Unit=watchpair-v2-cd.service
+
+[Install]
+WantedBy=timers.target

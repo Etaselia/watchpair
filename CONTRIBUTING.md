@@ -20,4 +20,4 @@ If you use the tracked Git hooks, run `npm run hooks:install` once. The commit h
 
 Use Conventional Commit subjects for pull requests, such as `fix: preserve the selected subtitle` or `feat: improve queue navigation`. Changes enter `main` through squash-merged pull requests after the required checks pass.
 
-Publishing a release and switching the coordinator are operator actions. Follow the [distribution procedure](v2/DISTRIBUTION.md) for signing, platform checks, and corresponding source, and the [VPS rollout guide](v2/deploy/VPS-ROLLOUT.md) for deployment. Keep release signing keys and production environment settings outside the repository.
+The production VPS builds and deploys a `main` revision after its push CI passes. See the [VPS rollout guide](v2/deploy/VPS-ROLLOUT.md#automatic-coordinator-and-relay-deployment) for checks, rollback, and operator controls. Desktop releases follow the [signed distribution procedure](v2/DISTRIBUTION.md). Keep release signing keys and production environment settings outside the repository.
