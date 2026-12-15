@@ -217,6 +217,8 @@ private slots:
       QTest::qWait(500);
       QVERIFY(guest->sharing.downloads().first().toObject().value(QStringLiteral("manualPaused")).toBool());
       guest->sharing.resume(download);
+      // Reconnecting can incur the 30-second direct retry cooldown before any
+      // remaining chunks can be transferred and verified.
       QTRY_VERIFY2_WITH_TIMEOUT(
           guest->sharing.downloads().first().toObject().value(QStringLiteral("state")).toString() ==
               QStringLiteral("Ready"),
@@ -227,7 +229,7 @@ private slots:
                                         {QStringLiteral("guestEvents"), guest->activity()},
                                         {QStringLiteral("hostEvents"), host.activity()}})
                   .toJson(QJsonDocument::Compact))),
-          30000);
+          45000);
       const auto copy = guest->sharing.downloads().first().toObject();
       QFile file(copy.value(QStringLiteral("path")).toString());
       QVERIFY(file.open(QIODevice::ReadOnly));

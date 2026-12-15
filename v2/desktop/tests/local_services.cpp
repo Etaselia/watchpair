@@ -727,6 +727,60 @@ private slots:
     result = fetch(true);
     QVERIFY(!result.error.isEmpty());
   }
+  void storageLastUsedKeepsWatchTimeWhenFilesAreTouched() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    wp::AppServices app(tmp.filePath(QStringLiteral("profile")), nullptr, true, true);
+    const auto root = wp::owned::allocate(tmp.filePath(QStringLiteral("copies")),
+                                          QStringLiteral("copy"), QStringLiteral("nonce"));
+    const auto path = root + QStringLiteral("/media.mkv");
+    write(path, QByteArray(1024 * 1024, 'v'));
+    const qint64 watched = QDateTime::currentMSecsSinceEpoch() - 30LL * 24 * 60 * 60 * 1000;
+    app.store.put(QStringLiteral("direct"), QStringLiteral("copy"),
+                  {{QStringLiteral("id"), QStringLiteral("copy")},
+                   {QStringLiteral("root"), root},
+                   {QStringLiteral("nonce"), QStringLiteral("nonce")},
+                   {QStringLiteral("path"), path},
+                   {QStringLiteral("state"), QStringLiteral("Ready")},
+                   {QStringLiteral("label"), QStringLiteral("Watched copy")}});
+    const QString server = QStringLiteral("http://127.0.0.1:9");
+    const QString roomId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString memberId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString token(43, QLatin1Char('A'));
+    const auto key = QString::fromLatin1(
+        QCryptographicHash::hash((server + QLatin1Char('/') + roomId).toUtf8(), QCryptographicHash::Sha256)
+            .toHex());
+    app.store.put(QStringLiteral("room-private"), key,
+                  {{QStringLiteral("server"), server},
+                   {QStringLiteral("roomId"), roomId},
+                   {QStringLiteral("memberId"), memberId},
+                   {QStringLiteral("token"), token}});
+    app.store.put(QStringLiteral("room-cache"), key,
+                  {{QStringLiteral("roomId"), roomId},
+                   {QStringLiteral("queueRevision"), 1},
+                   {QStringLiteral("sources"), QJsonArray{}},
+                   {QStringLiteral("entries"),
+                    QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("entry")},
+                                           {QStringLiteral("sourceId"), QStringLiteral("source")},
+                                           {QStringLiteral("enabled"), true},
+                                           {QStringLiteral("watchedAt"), double(watched)}}}}});
+    app.store.put(QStringLiteral("room-source"), key + QStringLiteral(":source"),
+                  {{QStringLiteral("room"), key},
+                   {QStringLiteral("source"), QStringLiteral("source")},
+                   {QStringLiteral("download"), QStringLiteral("copy")}});
+    app.rooms.restore();
+    QSignalSpy preview(&app.storage, &wp::StorageManager::previewReady);
+    app.storage.refresh();
+    QTRY_VERIFY_WITH_TIMEOUT(!preview.isEmpty(), 5000);
+    QJsonObject row;
+    for (auto value : preview.last().first().toJsonArray())
+      if (value.toObject().value(QStringLiteral("key")).toString() == QStringLiteral("direct:copy"))
+        row = value.toObject();
+    QVERIFY(!row.isEmpty());
+    // A later file mtime (download, recheck, subtitle write, restore) must not
+    // replace the time the episode was actually watched.
+    QCOMPARE(row.value(QStringLiteral("lastUsed")).toInteger(), watched);
+  }
   void ownedStorageMovesPinsPreviewAndExternalFilesAreSafe() {
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
