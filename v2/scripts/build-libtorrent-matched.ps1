@@ -27,7 +27,7 @@ $taskInputs = Join-Path $taskOutput 'inputs'
 $taskSources = Join-Path $taskOutput 'source'
 $taskBuild = Join-Path $taskOutput 'build'
 $taskInstall = Join-Path $taskOutput 'prefix'
-New-Item -ItemType Directory -Path $taskInputs, $taskSources | Out-Null
+New-Item -ItemType Directory -Path $taskInputs, $taskSources, $taskBuild | Out-Null
 $taskMember = 'mingw-w64-libtorrent-rasterbar/libtorrent-rasterbar-2.1.2.tar.gz'
 & $taskTar -xf $taskArchive -C $taskInputs $taskMember 'mingw-w64-libtorrent-rasterbar/PKGBUILD'
 if ($LASTEXITCODE) { throw 'Could not extract the pinned source inputs.' }
