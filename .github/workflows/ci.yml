@@ -122,7 +122,7 @@ jobs:
           pacboy: >-
             gcc:p cmake:p ninja:p pkgconf:p libarchive:p
             qt6-base:p qt6-websockets:p qt6-svg:p mpv:p
-            libtorrent-rasterbar:p curl:p openssl:p
+            libtorrent-rasterbar:p boost:p curl:p openssl:p
       - name: Build and test the Windows client
         shell: pwsh
         env:
