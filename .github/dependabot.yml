@@ -1,7 +1,7 @@
 version: 2
 updates:
   - package-ecosystem: npm
-    directory: /
+    directory: /v2/coordinator
     schedule:
       interval: weekly
       day: monday
@@ -11,20 +11,9 @@ updates:
     ignore:
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
-      - dependency-name: eslint
-        update-types: ["version-update:semver-major"]
       - dependency-name: typescript
         update-types: ["version-update:semver-major"]
     open-pull-requests-limit: 10
-  - package-ecosystem: npm
-    directory: /companion
-    schedule:
-      interval: weekly
-      day: monday
-    groups:
-      companion-minor-and-patch:
-        update-types: [minor, patch]
-    open-pull-requests-limit: 5
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -34,7 +23,7 @@ updates:
       actions:
         patterns: ["*"]
   - package-ecosystem: docker
-    directory: /
+    directory: /v2/deploy
     schedule:
       interval: weekly
       day: monday
