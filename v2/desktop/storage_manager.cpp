@@ -215,8 +215,12 @@ void StorageManager::refresh() {
           modified = std::max(modified, info.lastModified().toMSecsSinceEpoch());
         }
       row.insert(QStringLiteral("bytes"), bytes);
+      // A file write (download completion, recheck, subtitle sidecar, storage
+      // restore) is not a use. When the row already has a watched or creation
+      // time, keep it; mtime is only a fallback for rows with no timestamp.
+      const auto known = row.value(QStringLiteral("lastUsed")).toInteger();
       row.insert(QStringLiteral("lastUsed"),
-                 std::max(modified, row.value(QStringLiteral("lastUsed")).toInteger()));
+                 known > 0 ? known : std::max(modified, known));
       result.append(row);
     }
     return result;
