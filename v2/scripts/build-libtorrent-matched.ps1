@@ -48,6 +48,16 @@ $taskConfigure = @('-S', $taskSource, '-B', $taskBuild, '-G', 'Ninja',
   '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_INSTALL_PREFIX=$taskInstall", "-DCMAKE_PREFIX_PATH=$taskSdk",
   "-DCMAKE_CXX_COMPILER=$taskCompiler", '-DCMAKE_CXX_FLAGS=-DBOOST_ASIO_HAS_PTHREADS=1',
   '-DBUILD_SHARED_LIBS=ON', '-Dbuild_tests=OFF', '-Dbuild_examples=OFF', '-Dbuild_tools=OFF')
+# Boost.JSON in the WebSocket tracker now calls the compiled Charconv library.
+# Keep the pinned source intact and attach the dependency after target creation.
+$taskBoostLink = Join-Path $taskBuild 'watchpair-boost.cmake'
+@'
+if(PROJECT_IS_TOP_LEVEL)
+  find_package(Boost CONFIG REQUIRED COMPONENTS charconv)
+  cmake_language(DEFER CALL set_property TARGET torrent-rasterbar APPEND PROPERTY LINK_LIBRARIES Boost::charconv)
+endif()
+'@ | Set-Content -LiteralPath $taskBoostLink -Encoding ascii
+$taskConfigure += "-DCMAKE_PROJECT_INCLUDE=$taskBoostLink"
 $taskPublicConfigure = foreach ($taskArgument in $taskConfigure) {
   $taskArgument.Replace($taskSource, '<SOURCE>').Replace($taskBuild, '<BUILD>').Replace($taskInstall, '<PREFIX>').Replace($taskSdk, '<SDK>')
 }
