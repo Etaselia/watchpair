@@ -15,6 +15,9 @@
 #include <cstring>
 namespace wp {
 namespace {
+constexpr qint64 heartbeatGraceMs = 5000;
+constexpr qint64 reconnectGraceMs = 3000;
+
 QString uuid() {
   return QUuid::createUuid().toString(QUuid::WithoutBraces);
 }
@@ -641,15 +644,22 @@ void RoomClient::begin(const QString &key) {
   c.socket->setMaxAllowedIncomingMessageSize(16 * 1024 * 1024);
   c.socket->setMaxAllowedIncomingFrameSize(16 * 1024 * 1024);
   const auto epoch = c.epoch = ++connectionEpoch_;
+  const bool resuming = canContinuePlayback(key);
   c.online = false;
   c.fresh = false;
-  c.bestRtt = 1e20;
-  c.clockSamples.clear();
-  c.state = QStringLiteral("Connecting…");
+  if (!resuming) {
+    c.bestRtt = 1e20;
+    c.clockSamples.clear();
+    c.playbackConnectionId.clear();
+  }
+  c.state = resuming ? QStringLiteral("Reconnecting…") : QStringLiteral("Connecting…");
   QUrl url = endpoint(c.credential, QStringLiteral("/events"));
   url.setScheme(url.scheme() == QStringLiteral("https") ? QStringLiteral("wss") : QStringLiteral("ws"));
   QNetworkRequest request(url);
   request.setRawHeader("X-WatchPair-Protocol", "2");
+  request.setRawHeader("X-WatchPair-Playback-Resume", "1");
+  if (resuming)
+    request.setRawHeader("X-WatchPair-Resume-Connection", c.playbackConnectionId.toLatin1());
   request.setRawHeader("X-WatchPair-Series-Events", "1");
   const auto socketSpan = TraceSpan::start("desktop.coordinator.websocket", true);
   if (const auto header = socketSpan.traceparent(); !header.isEmpty()) {
@@ -671,7 +681,7 @@ void RoomClient::begin(const QString &key) {
     auto &c = connection(key);
     if (c.epoch != epoch)
       return;
-    c.lastPong = now();
+    c.lastContact = now();
     c.attempts = 0;
     c.retryAt = 0;
     c.state = QStringLiteral("Synchronizing…");
@@ -689,9 +699,13 @@ void RoomClient::begin(const QString &key) {
     auto &c = connection(key);
     if (c.epoch != epoch)
       return;
+    const auto code = int(c.socket->closeCode());
+    if (code == 1005 || code == 1006)
+      allowPlaybackContinuation(c);
+    else
+      c.playbackContinuationUntil = 0;
     c.online = false;
     c.fresh = false;
-    const auto code = int(c.socket->closeCode());
     emit trace(QStringLiteral("COORDINATOR_SOCKET_CLOSED"), {},
                {{QStringLiteral("roomRef"), diagnosticRef(key)}, {QStringLiteral("closeCode"), code}});
     c.terminal = c.terminal || code == 4001 || code == 4003 || code == 4004;
@@ -734,7 +748,7 @@ void RoomClient::begin(const QString &key) {
     emit connectionChanged(key);
     refresh(key);
   });
-  c.lastPong = now();
+  c.lastContact = now();
   c.retryAt = now() + 15000;
   c.socket->open(request);
   emit connectionChanged(key);
@@ -751,7 +765,7 @@ void RoomClient::message(const QString &key, quint64 epoch, const QString &text)
     if (type == QStringLiteral("pong")) {
       const double sent = event.value(QStringLiteral("clientTime")).toDouble(), rtt = now() - sent;
       if (rtt >= 0 && rtt < 15000 && event.value(QStringLiteral("serverTime")).toDouble() > 0) {
-        c.lastPong = now();
+        c.lastContact = now();
         c.clockSamples.append(
             {rtt, event.value(QStringLiteral("serverTime")).toDouble() - (now() + sent) / 2});
         while (c.clockSamples.size() > 30)
@@ -795,6 +809,10 @@ void RoomClient::message(const QString &key, quint64 epoch, const QString &text)
         syncSeriesPreference(c);
       }
       apply(key, data, true);
+      c.lastContact = now();
+      const auto resumeId = event.value(QStringLiteral("playbackConnectionId")).toString();
+      c.playbackConnectionId = roomId(resumeId) ? resumeId : QString{};
+      c.playbackContinuationUntil = 0;
       c.online = true;
       c.fresh = true;
       c.state = QStringLiteral("Connected");
@@ -805,15 +823,17 @@ void RoomClient::message(const QString &key, quint64 epoch, const QString &text)
     if (!c.fresh || revision < previous)
       return;
     if (revision > previous + 1) {
+      allowPlaybackContinuation(c);
       c.fresh = false;
       c.online = false;
       refresh(key);
       emit connectionChanged(key);
       return;
     }
-    if (type == QStringLiteral("state"))
+    if (type == QStringLiteral("state")) {
       apply(key, data, false);
-    else if (type == QStringLiteral("presence")) {
+      c.lastContact = now();
+    } else if (type == QStringLiteral("presence")) {
       const auto member = data.value(QStringLiteral("member")).toObject();
       auto members = c.snapshot.value(QStringLiteral("members")).toArray();
       for (int i = 0; i < members.size(); ++i)
@@ -822,6 +842,7 @@ void RoomClient::message(const QString &key, quint64 epoch, const QString &text)
           break;
         }
       c.snapshot.insert(QStringLiteral("members"), members);
+      c.lastContact = now();
       emit changed(key);
     }
   } catch (const AppError &e) {
@@ -1027,10 +1048,15 @@ void RoomClient::flush(const QString &key) {
             }
           });
 }
+void RoomClient::allowPlaybackContinuation(Connection &c) {
+  if (c.online && c.fresh && !c.terminal && !c.playbackConnectionId.isEmpty())
+    c.playbackContinuationUntil = std::min(now() + reconnectGraceMs, c.lastContact + heartbeatGraceMs);
+}
 void RoomClient::tick() {
   for (auto &[key, c] : connections_) {
     if (c->socket && c->socket->state() == QAbstractSocket::ConnectedState) {
-      if (now() - c->lastPong > 3000) {
+      if (now() - c->lastContact >= heartbeatGraceMs) {
+        c->playbackContinuationUntil = 0;
         c->online = false;
         c->fresh = false;
         c->state = QStringLiteral("Coordinator heartbeat lost. Playback paused.");
@@ -1089,6 +1115,11 @@ void RoomClient::refresh(const QString &key) {
               apply(key, data, true);
               c.fresh = true;
               c.online = c.socket && c.socket->state() == QAbstractSocket::ConnectedState;
+              if (c.online) {
+                c.lastContact = now();
+                c.playbackContinuationUntil = 0;
+                c.state = QStringLiteral("Connected");
+              }
               emit connectionChanged(key);
             } catch (const AppError &e) {
               emit error(key, e.code(), e.message(), {});
@@ -1097,8 +1128,12 @@ void RoomClient::refresh(const QString &key) {
 }
 void RoomClient::sendStatus(const QString &key, const QJsonObject &status) {
   auto &c = connection(key);
-  if (connected(key) && c.socket->bytesToWrite() < 64 * 1024)
-    c.socket->sendTextMessage(QString::fromUtf8(QJsonDocument(status).toJson(QJsonDocument::Compact)));
+  if (!connected(key) || c.socket->bytesToWrite() >= 64 * 1024)
+    return;
+  auto report = status;
+  if (!c.playbackConnectionId.isEmpty() && clockReady(key))
+    report.insert(QStringLiteral("reportedAt"), qint64(std::llround(serverNow(key))));
+  c.socket->sendTextMessage(QString::fromUtf8(QJsonDocument(report).toJson(QJsonDocument::Compact)));
 }
 void RoomClient::transferTicket(const QString &key, const QString &peer, quint16 listenPort) {
   auto &c = connection(key);
@@ -1163,6 +1198,7 @@ void RoomClient::forget(const QString &key) {
 }
 void RoomClient::reconnect(const QString &key) {
   auto &c = connection(key);
+  allowPlaybackContinuation(c);
   c.terminal = false;
   c.retryAt = 0;
   begin(key);
@@ -1193,6 +1229,10 @@ QJsonObject RoomClient::credential(const QString &key) const {
 bool RoomClient::connected(const QString &key) const {
   const auto it = connections_.find(key);
   return it != connections_.end() && it->second->online && it->second->fresh;
+}
+bool RoomClient::canContinuePlayback(const QString &key) const {
+  const auto it = connections_.find(key);
+  return it != connections_.end() && !it->second->terminal && now() < it->second->playbackContinuationUntil;
 }
 bool RoomClient::clockReady(const QString &key) const {
   return connection(key).bestRtt < 1e20;

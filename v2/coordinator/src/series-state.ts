@@ -1,5 +1,5 @@
 import type { Entry } from './protocol.js';
-import type { SeriesListing } from './series-provider.js';
+import type { SeriesCatalog, SeriesListing } from './series-provider.js';
 
 export type SeriesFollowStatus = 'active' | 'paused' | 'stopped' | 'finished';
 export type SeriesEntryBinding = Pick<Entry, 'id' | 'mediaId' | 'path' | 'size'>;
@@ -33,6 +33,7 @@ export type SeriesFollow = {
   nextEpisode: number;
   status: SeriesFollowStatus;
   expectedAirAt: number | null;
+  previousExpectedAirAt?: number;
   airtimeManual: boolean;
   nextCheckAt: number | null;
   nextCatalogAt: number | null;
@@ -40,8 +41,10 @@ export type SeriesFollow = {
   manualCheck: boolean;
   finalEpisode: number | null;
   episodeCount: number | null;
+  catalogStatus?: SeriesCatalog['status'];
   finishConfirmed: boolean; // The catalog marks this entry finished, even if its episode total is absent.
   error: string | null;
+  releaseReview?: 'edition' | 'ambiguous';
   alternative: SeriesAlternative | null;
   dismissedAlternativeHashes: string[];
   createdAt: number;

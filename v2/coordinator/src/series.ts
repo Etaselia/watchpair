@@ -37,7 +37,7 @@ type Preview = { input: string; malId?: number; listingId?: number; entryId?: st
 type Confirm = { draftId: string; expectedAirAt?: number | null; finalEpisode?: number | null; catalogEpisode?: number };
 export type SeriesAction = {
   revision: number; action: 'pause' | 'resume' | 'stop' | 'check' | 'skip' | 'approve-alternate' |
-    'dismiss-alternate' | 'set-airtime' | 'set-finale' | 'replace-source' | 'link-existing';
+    'dismiss-alternate' | 'set-airtime' | 'set-finale' | 'replace-source' | 'link-existing' | 'remove-completed';
   expectedAirAt?: number | null; finalEpisode?: number | null; alternativeId?: string; draftId?: string; entryId?: string;
 };
 
@@ -168,6 +168,11 @@ function publicFollow(follow: SeriesFollow) {
   return { id, malId, revision, title, anchorTitle, nextEpisode, status, nextCheckAt, lastCheckedAt, expectedAirAt, error,
     pending: status === 'stopped' ? null : follow.pendingSeed ? 'setup' : follow.pendingRelease ? 'episode' : null,
     episodeCount, finalEpisode: finale(follow), finalEpisodeOverride: follow.finalEpisode,
+    catalogFinished: follow.finishConfirmed,
+    catalogStatus: follow.catalogStatus ?? (follow.finishConfirmed ? 'finished_airing' : null),
+    canRemove: status === 'finished',
+    previousExpectedAirAt: follow.previousExpectedAirAt ?? null, airtimeManual: follow.airtimeManual,
+    pendingEpisodeTitle: follow.pendingRelease?.listing.title ?? null, releaseReview: follow.releaseReview ?? null,
     alternative: alternative ? { id: alternative.id, title: alternative.title } : null };
 }
 
@@ -203,7 +208,20 @@ export class SeriesService {
   }
 
   list(roomId: string) {
-    return { enabled: true, items: this.engine.store.listSeries(roomId).map(publicFollow) };
+    const store = this.engine.store;
+    const bindings = new Map<number, { episode: number; entryId: string }[]>();
+    for (const { malId, episode, entryId } of store.listSeriesEpisodeEntries(roomId)) {
+      const entries = bindings.get(malId) ?? [];
+      entries.push({ episode, entryId });
+      bindings.set(malId, entries);
+    }
+    return { enabled: true, items: store.listSeries(roomId).map(follow => ({
+      ...publicFollow(follow),
+      episodes: (bindings.get(follow.malId) ?? [])
+        .map(row => ({ ...row, episode: row.episode + follow.catalogEpisodeOffset }))
+        .filter(row => row.episode > 0)
+        .sort((a, b) => a.episode - b.episode),
+    })) };
   }
 
   desktopOnline(roomId: string) {
@@ -457,6 +475,8 @@ export class SeriesService {
     if (end !== null && follow.nextEpisode > end) {
       follow.status = 'finished'; follow.nextCheckAt = null; follow.nextCatalogAt = null;
       follow.expectedAirAt = null; follow.alternative = null; follow.manualCheck = false; follow.error = null;
+      delete follow.previousExpectedAirAt;
+      delete follow.releaseReview;
       delete follow.pendingRelease;
       return true;
     }
@@ -466,6 +486,8 @@ export class SeriesService {
   private advance(follow: SeriesFollow, now: number) {
     delete follow.pendingRelease;
     ++follow.nextEpisode;
+    delete follow.previousExpectedAirAt;
+    delete follow.releaseReview;
     follow.airtimeManual = false;
     follow.manualCheck = false;
     follow.expectedAirAt = forecast(follow, follow.nextEpisode);
@@ -505,6 +527,7 @@ export class SeriesService {
       airtimeManual: input.expectedAirAt !== undefined,
       expectedAirAt: null, nextCheckAt: null, lastCheckedAt: null, finalEpisode: input.finalEpisode ?? null,
       finishConfirmed: draft.catalog.status === 'finished_airing',
+      catalogStatus: draft.catalog.status,
       nextCatalogAt: now + CATALOG_INTERVAL, manualCheck: false, dismissedAlternativeHashes: [],
       error: null, alternative: null, createdAt: now, updatedAt: now };
     follow.expectedAirAt = input.expectedAirAt !== undefined ? input.expectedAirAt : forecast(follow, follow.nextEpisode);
@@ -541,6 +564,11 @@ export class SeriesService {
   async action(roomId: string, id: string, memberId: string, input: SeriesAction, reauthenticate = () => {}) {
     const now = this.engine.now();
     const original = this.existing(roomId, id, input.revision);
+    if (input.action === 'remove-completed') {
+      requireThat(original.status === 'finished', 'SERIES_INACTIVE', 'Only completed follows can be removed.', 409);
+      this.engine.removeFinishedSeries(roomId, id, original.revision);
+      return { item: publicFollow(original), removedId: id };
+    }
     const follow = { ...original, revision: original.revision + 1, updatedAt: now };
     const ledger = this.engine.store;
     const active = () => requireThat(follow.status === 'active', 'SERIES_INACTIVE', 'Resume this series follow first.', 409);
@@ -581,7 +609,8 @@ export class SeriesService {
         follow.manualCheck = true; follow.nextCheckAt = now; break;
       case 'set-airtime':
         active(); requireThat(input.expectedAirAt !== undefined, 'SERIES_AIRTIME', 'Supply an airtime or choose unknown.', 400);
-        follow.expectedAirAt = input.expectedAirAt; follow.airtimeManual = true; follow.manualCheck = false;
+        this.setExpectedAirtime(follow, input.expectedAirAt);
+        follow.airtimeManual = true; follow.manualCheck = false;
         if (input.expectedAirAt !== null) {
           const anchor = parseSeriesTitle(follow.anchorTitle)!;
           follow.anchorBroadcastAt = input.expectedAirAt - (follow.nextEpisode - anchor.episode) * 7 * DAY;
@@ -656,6 +685,13 @@ export class SeriesService {
     return { item: publicFollow(follow) };
   }
 
+  private setExpectedAirtime(follow: SeriesFollow, airtime: number | null) {
+    if (airtime === null) delete follow.previousExpectedAirAt;
+    else if (follow.expectedAirAt !== null && follow.expectedAirAt !== airtime)
+      follow.previousExpectedAirAt = follow.expectedAirAt;
+    follow.expectedAirAt = airtime;
+  }
+
   runOnce(): Promise<void> {
     if (this.closing) return Promise.resolve();
     if (this.running) return this.running;
@@ -722,6 +758,7 @@ export class SeriesService {
       follow.nextCatalogAt = now + CATALOG_INTERVAL;
       follow.title = catalog.title; follow.catalogTitles = verifiedCatalogTitles(catalog); follow.episodeCount = catalog.episodeCount;
       follow.finishConfirmed = catalog.status === 'finished_airing';
+      follow.catalogStatus = catalog.status;
       follow.broadcastDayJapan = catalog.broadcastDayJapan; follow.broadcastTimeJapan = catalog.broadcastTimeJapan;
       const review = scopeReview(follow);
       if (review) {
@@ -736,8 +773,7 @@ export class SeriesService {
         if (anchor && follow.anchorBroadcastAt === null) {
           follow.anchorBroadcastAt = seedBroadcast(catalog, follow.anchorPublishedAt, anchor.episode - follow.catalogEpisodeOffset);
         }
-        const predicted = forecast(follow, follow.nextEpisode);
-        follow.expectedAirAt = predicted;
+        this.setExpectedAirtime(follow, forecast(follow, follow.nextEpisode));
         if (!follow.manualCheck && !follow.pendingRelease) follow.nextCheckAt = scheduledCheck(follow, now);
       }
       if (previousReview && follow.nextCheckAt === null) follow.nextCheckAt = scheduledCheck(follow, now);
@@ -819,6 +855,7 @@ export class SeriesService {
     follow.manualCheck = false;
     follow.lastCheckedAt = now;
     follow.error = null;
+    delete follow.releaseReview;
     try {
       const query = anchor.stem.slice(0, 120);
       const catalogTerms = catalogSearchTerms(follow.title, anchor.season, query);
@@ -888,21 +925,32 @@ export class SeriesService {
         if (!due) return;
         if (exact.length > 1) {
           follow.error = 'Several distinct releases match this episode. Pick the correct release in a new preview.';
+          follow.releaseReview = 'ambiguous';
           follow.alternative = null;
         } else {
-          if (matches.length && follow.error === null) follow.error = 'The selected release group changed edition. Confirm a new source or approve a one-time alternative.';
-          if (follow.dismissedAlternativeHashes.length < MAX_ALTERNATE_DISMISSALS) {
-            let alternatives: ReturnType<SeriesService['choose']> = [];
-            for (const term of [query, ...catalogTerms, ...olderTerms]) {
-              this.existing(follow.roomId, follow.id, revision);
-              alternatives = this.choose(follow, await search(term), anchor, rawEpisode, false, now)
-                .filter(item => !follow.dismissedAlternativeHashes.includes(item.listing.infoHash));
-              if (alternatives.length) break;
-            }
-            alternatives.sort((a, b) => Number(b.release.edition === anchor.edition) - Number(a.release.edition === anchor.edition) ||
-              (b.listing.seeders ?? 0) - (a.listing.seeders ?? 0) || b.listing.publishedAt - a.listing.publishedAt);
-            follow.alternative = await this.offer(follow, alternatives.map(item => item.listing));
+          if (matches.length && follow.error === null) {
+            follow.error = 'The preferred group posted this episode with a different edition. Review the release before adding it.';
+            follow.releaseReview = 'edition';
           }
+          if (follow.dismissedAlternativeHashes.length < MAX_ALTERNATE_DISMISSALS) {
+            const notDismissed = (item: { listing: SeriesListing }) =>
+              !follow.dismissedAlternativeHashes.includes(item.listing.infoHash);
+            const options = matches.filter(item => item.release.edition !== anchor.edition && notDismissed(item));
+            const sortByEdition = (a: typeof options[number], b: typeof options[number]) =>
+              Number(b.release.edition === anchor.edition) - Number(a.release.edition === anchor.edition) ||
+              (b.listing.seeders ?? 0) - (a.listing.seeders ?? 0) || b.listing.publishedAt - a.listing.publishedAt;
+            let offer = await this.offer(follow, options.sort(sortByEdition).map(item => item.listing));
+            if (!offer) {
+              let alternatives: typeof options = [];
+              for (const term of [query, ...catalogTerms, ...olderTerms]) {
+                this.existing(follow.roomId, follow.id, revision);
+                alternatives = this.choose(follow, await search(term), anchor, rawEpisode, false, now).filter(notDismissed);
+                if (alternatives.length) break;
+              }
+              offer = await this.offer(follow, alternatives.sort(sortByEdition).map(item => item.listing));
+            }
+            follow.alternative = offer;
+          } else follow.alternative = null;
         }
         if (this.closing) return;
         follow.nextCheckAt = this.nextRetry(follow, now, manual && i === 0);

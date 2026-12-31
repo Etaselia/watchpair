@@ -16,6 +16,7 @@
 #include <QStatusBar>
 #include <QToolButton>
 #include <QSurfaceFormat>
+#include <QTabBar>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -258,6 +259,50 @@ private slots:
       QTRY_VERIFY_WITH_TIMEOUT(!button(*manager, QStringLiteral("Use this release once")), 5000);
       for (const auto &transfer : services.transfers.transfers())
         QCOMPARE(transfer.wanted, 0);
+
+      auto *filters = manager->findChild<QTabBar *>(QStringLiteral("SeriesFollowFilters"));
+      auto *progress = manager->findChild<QLabel *>(QStringLiteral("SeriesRoomProgress"));
+      auto *episodes = manager->findChild<QListWidget *>(QStringLiteral("SeriesRoomEpisodes"));
+      QVERIFY(filters && progress && episodes);
+      QTRY_COMPARE_WITH_TIMEOUT(progress->text(), QStringLiteral("0 of 2 watched"), 5000);
+      const auto entries = services.rooms.room(room).value(QStringLiteral("entries")).toArray();
+      const auto watched = entries.first().toObject().value(QStringLiteral("id"));
+      services.rooms.command(
+          room, {{QStringLiteral("type"), QStringLiteral("history.mark")},
+                 {QStringLiteral("ids"), QJsonArray{watched}}, {QStringLiteral("watched"), true}});
+      QTRY_COMPARE_WITH_TIMEOUT(progress->text(), QStringLiteral("1 of 2 watched"), 5000);
+      QVERIFY(episodes->item(0)->text().contains(QStringLiteral("Watched")));
+
+      bool finalized = false;
+      services.rooms.loadSeriesFollows(room, &window, [&](const QJsonObject &response, const QString &error) {
+        QVERIFY(error.isEmpty());
+        const auto follow = response.value(QStringLiteral("items")).toArray().first().toObject();
+        services.rooms.seriesFollowAction(
+            room, follow.value(QStringLiteral("id")).toString(),
+            {{QStringLiteral("action"), QStringLiteral("set-finale")},
+             {QStringLiteral("revision"), follow.value(QStringLiteral("revision"))},
+             {QStringLiteral("finalEpisode"), follow.value(QStringLiteral("nextEpisode")).toInt() - 1}},
+            &window, [&](const QJsonObject &, const QString &failure) {
+              QVERIFY(failure.isEmpty());
+              finalized = true;
+            });
+      });
+      QTRY_VERIFY_WITH_TIMEOUT(finalized, 5000);
+      filters->setCurrentIndex(3);
+      QTRY_COMPARE_WITH_TIMEOUT(list->count(), 1, 5000);
+      QVERIFY(list->currentItem()->text().contains(QStringLiteral("Finale in queue")));
+      QTRY_VERIFY_WITH_TIMEOUT(available(QStringLiteral("Remove follow")), 5000);
+      screenshot(*manager, QStringLiteral("series-completed"));
+      QTimer::singleShot(0, &window, [] {
+        if (auto *question = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+          question->button(QMessageBox::Yes)->click();
+      });
+      QTest::mouseClick(button(*manager, QStringLiteral("Remove follow")), Qt::LeftButton);
+      QTRY_COMPARE_WITH_TIMEOUT(list->count(), 0, 5000);
+      filters->setCurrentIndex(0);
+      QCOMPARE(list->count(), 0);
+      QCOMPARE(services.rooms.room(room).value(QStringLiteral("entries")).toArray().size(), 2);
+      QVERIFY(services.rooms.entry(room, watched.toString()).value(QStringLiteral("watchedAt")).isDouble());
       window.prepareToQuit();
       services.shutdown();
     } catch (const std::exception &e) {

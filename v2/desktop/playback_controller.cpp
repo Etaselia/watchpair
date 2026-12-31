@@ -12,8 +12,7 @@ PlaybackController::PlaybackController(LocalStore &store, RoomClient &rooms, Roo
   player_.setSubtitleScale(store_.setting(QStringLiteral("subtitleScale"), 1).toDouble());
   connect(&rooms_, &RoomClient::connectionChanged, this, [this](const QString &room) {
     if (room == room_ && !local_ && !rooms_.connected(room)) {
-      player_.setPaused(true);
-      reason_ = rooms_.connectionState(room);
+      handleInterruptedConnection();
       emit changed();
     }
   });
@@ -37,6 +36,20 @@ PlaybackController::PlaybackController(LocalStore &store, RoomClient &rooms, Roo
   start_.setTimerType(Qt::PreciseTimer);
   connect(&start_, &QTimer::timeout, this, &PlaybackController::tick);
   timer_.start(200);
+}
+void PlaybackController::handleInterruptedConnection() {
+  const auto playback = rooms_.room(room_).value(QStringLiteral("playback")).toObject();
+  if (rooms_.canContinuePlayback(room_) && joined() && stream_ && player_.loaded() &&
+      playback.value(QStringLiteral("entryId")).toString() == entry_ &&
+      playback.value(QStringLiteral("generation")).toInt(-1) == generation_ &&
+      !playback.value(QStringLiteral("paused")).toBool(true) &&
+      !player_.paused() && !player_.buffering() && !player_.seeking() && !player_.atEnd() &&
+      player_.error().isEmpty()) {
+    reason_.clear();
+    return;
+  }
+  player_.setPaused(true);
+  reason_ = rooms_.connectionState(room_);
 }
 PlaybackController::~PlaybackController() {
   timer_.stop();
@@ -370,8 +383,7 @@ void PlaybackController::tick() {
     if (room_.isEmpty())
       return;
     if (!rooms_.connected(room_)) {
-      player_.setPaused(true);
-      reason_ = rooms_.connectionState(room_);
+      handleInterruptedConnection();
       emit changed();
       return;
     }
@@ -489,7 +501,7 @@ void PlaybackController::tick() {
                        {QStringLiteral("entryId"), p.value(QStringLiteral("entryId"))},
                        {QStringLiteral("ready"), ready},
                        {QStringLiteral("reason"), reason_.left(300)},
-                       {QStringLiteral("position"), std::max(0.0, player_.sampledPosition())},
+                       {QStringLiteral("position"), std::max(0.0, player_.position())},
                        {QStringLiteral("duration"), player_.duration() > 0 ? QJsonValue(player_.duration())
                                                                            : QJsonValue(QJsonValue::Null)},
                        {QStringLiteral("identity"), binding.source ? binding.identity : QString()},

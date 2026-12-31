@@ -48,6 +48,7 @@ signals:
 private:
   void enforceExplicitWatch(const QString &room);
   void tick();
+  void handleInterruptedConnection();
   void closeReader();
   void load(const MediaBinding &binding, const QString &entry, int generation, double target);
   QJsonObject self() const;

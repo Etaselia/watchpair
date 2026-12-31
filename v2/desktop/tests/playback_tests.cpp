@@ -126,6 +126,17 @@ private slots:
                              5000);
     host.playback.togglePause();
     QTRY_VERIFY_WITH_TIMEOUT(!playback(host, room).value(QStringLiteral("paused")).toBool(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(!host.player.paused() && !guest.player.paused(), 5000);
+    const auto playingGeneration = playback(host, room).value(QStringLiteral("generation"));
+    const double positionBeforeReconnect = guest.player.position();
+    guest.rooms.reconnect(room);
+    QVERIFY(!guest.rooms.connected(room));
+    QVERIFY(guest.rooms.canContinuePlayback(room));
+    QVERIFY(!guest.player.paused());
+    QTRY_VERIFY_WITH_TIMEOUT(guest.rooms.connected(room) && !guest.player.paused(), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(guest.player.position() > positionBeforeReconnect + 0.2, 2000);
+    QCOMPARE(playback(host, room).value(QStringLiteral("generation")), playingGeneration);
+    QCOMPARE(playback(guest, room).value(QStringLiteral("generation")), playingGeneration);
     QSignalSpy hostErrors(&host.playback, &wp::PlaybackController::error);
     QSignalSpy guestErrors(&guest.playback, &wp::PlaybackController::error);
     host.playback.choose(second);

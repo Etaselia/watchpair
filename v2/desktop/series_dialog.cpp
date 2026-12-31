@@ -3,6 +3,7 @@
 #include <QComboBox>
 #include <QDateTimeEdit>
 #include <QDialogButtonBox>
+#include <QFrame>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -13,12 +14,16 @@
 #include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QSplitter>
+#include <QTabBar>
 #include <QTableWidget>
 #include <QTimeZone>
 #include <QToolButton>
+#include <QStyle>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <array>
@@ -57,21 +62,89 @@ QString statusLabel(const QJsonObject &item) {
   if (status == QStringLiteral("stopped"))
     return QObject::tr("Stopped");
   if (status == QStringLiteral("finished"))
-    return QObject::tr("Finished");
+    return QObject::tr("Follow complete");
   const auto pending = item.value(QStringLiteral("pending")).toString();
   if (pending == QStringLiteral("setup"))
     return QObject::tr("Pending · Verifying starting release");
   if (pending == QStringLiteral("episode"))
     return QObject::tr("Pending · Verifying episode metadata");
   if (!item.value(QStringLiteral("alternative")).toObject().isEmpty())
-    return QObject::tr("Host review");
+    return QObject::tr("Release needs host review");
+  if (item.value(QStringLiteral("releaseReview")).isString())
+    return QObject::tr("Release needs review");
   if (!item.value(QStringLiteral("error")).toString().isEmpty())
     return QObject::tr("Needs attention");
   if (!item.value(QStringLiteral("expectedAirAt")).isDouble())
-    return QObject::tr("Airtime unknown");
-  return item.value(QStringLiteral("expectedAirAt")).toInteger() > QDateTime::currentMSecsSinceEpoch()
-             ? QObject::tr("Waiting for airtime")
-             : QObject::tr("Waiting for release");
+    return item.value(QStringLiteral("nextCheckAt")).isDouble() ? QObject::tr("Waiting for release")
+                                                                : QObject::tr("Airtime unknown");
+  if (item.value(QStringLiteral("expectedAirAt")).toInteger() <= QDateTime::currentMSecsSinceEpoch())
+    return QObject::tr("Past expected airtime");
+  return item.value(QStringLiteral("previousExpectedAirAt")).isDouble() ? QObject::tr("Airtime updated")
+                                                                        : QObject::tr("Scheduled");
+}
+
+enum SeriesFilter { AllFollows, ToWatch, NeedsAttention, Completed };
+
+bool needsAttention(const QJsonObject &item) {
+  const auto status = item.value(QStringLiteral("status")).toString();
+  if (status != QStringLiteral("active"))
+    return false;
+  const auto airtime = item.value(QStringLiteral("expectedAirAt"));
+  return !item.value(QStringLiteral("alternative")).toObject().isEmpty() ||
+         !item.value(QStringLiteral("error")).toString().isEmpty() ||
+         item.value(QStringLiteral("previousExpectedAirAt")).isDouble() ||
+         (airtime.isDouble() && airtime.toInteger() <= QDateTime::currentMSecsSinceEpoch());
+}
+
+int listedEpisode(const QJsonObject &item) {
+  const int next = item.value(QStringLiteral("nextEpisode")).toInt();
+  return item.value(QStringLiteral("pending")).toString() == QStringLiteral("setup") ? next - 1 : next;
+}
+
+struct EpisodeStatus {
+  int number;
+  QJsonObject entry;
+};
+
+QList<EpisodeStatus> seriesEpisodes(RoomClient &rooms, const QString &room, const QJsonObject &item) {
+  QList<EpisodeStatus> episodes;
+  for (const auto value : item.value(QStringLiteral("episodes")).toArray()) {
+    const auto binding = value.toObject();
+    const auto id = binding.value(QStringLiteral("entryId")).toString();
+    const int number = binding.value(QStringLiteral("episode")).toInt();
+    const auto entry = id.isEmpty() ? QJsonObject{} : rooms.entry(room, id);
+    if (number > 0 && !entry.isEmpty())
+      episodes.append({number, entry});
+  }
+  return episodes;
+}
+
+bool watchedInRoom(const EpisodeStatus &episode) {
+  return episode.entry.value(QStringLiteral("watchedAt")).isDouble();
+}
+
+bool queuedInRoom(const EpisodeStatus &episode) {
+  return !watchedInRoom(episode) && episode.entry.value(QStringLiteral("enabled")).toBool();
+}
+
+QString broadcastLabel(const QJsonObject &item) {
+  const auto status = item.value(QStringLiteral("catalogStatus")).toString();
+  if (status == QStringLiteral("finished_airing") || item.value(QStringLiteral("catalogFinished")).toBool())
+    return QObject::tr("Finished airing");
+  if (status == QStringLiteral("currently_airing"))
+    return QObject::tr("Airing");
+  if (status == QStringLiteral("not_yet_aired"))
+    return QObject::tr("Not yet airing");
+  return item.contains(QStringLiteral("catalogFinished")) ? QObject::tr("Airing status unconfirmed") : QString{};
+}
+
+void setSeriesTone(QLabel *label, const char *tone) {
+  const auto value = QString::fromLatin1(tone);
+  if (label->property("seriesTone").toString() == value)
+    return;
+  label->setProperty("seriesTone", value);
+  label->style()->unpolish(label);
+  label->style()->polish(label);
 }
 
 bool currentHost(RoomClient &rooms, const QString &room) {
@@ -246,6 +319,10 @@ SeriesFollowDialog::SeriesFollowDialog(RoomClient &rooms, QString room, QWidget 
     if (key == room_)
       updateActions();
   });
+  connect(&rooms_, &RoomClient::roomRemoved, this, [this](const QString &key) {
+    if (key == room_)
+      reject();
+  });
   updateActions();
   input_->setFocus();
   if (!anchorEntryId_.isEmpty())
@@ -410,48 +487,136 @@ SeriesManagerDialog::SeriesManagerDialog(RoomClient &rooms, QString room, QWidge
     : QDialog(parent), rooms_(rooms), room_(std::move(room)) {
   setObjectName(QStringLiteral("SeriesManagerDialog"));
   setWindowTitle(tr("Series follows"));
-  setMinimumSize(600, 420);
+  setMinimumSize(740, 410);
+  resize(980, 600);
   auto *layout = new QVBoxLayout(this);
-  layout->addWidget(plainLabel(tr("Series follows"), "SectionTitle"));
+  auto *header = new QHBoxLayout;
+  header->addWidget(plainLabel(tr("Series"), "PageTitle"), 1);
+  add_ = new QPushButton(tr("Follow a series…"));
+  add_->setObjectName(QStringLiteral("primary"));
+  refresh_ = new QPushButton(tr("Refresh"));
+  header->addWidget(refresh_);
+  header->addWidget(add_);
+  layout->addLayout(header);
   feedback_ = plainLabel(tr("Loading follows…"), "muted");
   layout->addWidget(feedback_);
+
+  auto *split = new QSplitter(Qt::Horizontal);
+  split->setChildrenCollapsible(false);
+  auto *library = new QWidget;
+  auto *left = new QVBoxLayout(library);
+  left->setContentsMargins(0, 0, 0, 0);
+  left->setSpacing(4);
+  filters_ = new QTabBar;
+  filters_->setObjectName(QStringLiteral("SeriesFollowFilters"));
+  filters_->setAccessibleName(tr("Filter series follows"));
+  filters_->setExpanding(false);
+  filters_->addTab(tr("All"));
+  filters_->addTab(tr("To watch"));
+  filters_->addTab(tr("Needs attention"));
+  filters_->addTab(tr("Completed"));
+  left->addWidget(filters_);
   list_ = new QListWidget;
   list_->setObjectName(QStringLiteral("SeriesFollowList"));
   list_->setAccessibleName(tr("Series followed in this room"));
   list_->setAlternatingRowColors(true);
   list_->setSelectionMode(QAbstractItemView::SingleSelection);
-  layout->addWidget(list_, 1);
+  list_->setWordWrap(true);
+  list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  left->addWidget(list_, 1);
+  split->addWidget(library);
+
+  auto *card = new QFrame;
+  card->setObjectName(QStringLiteral("Card"));
+  card->setMinimumWidth(335);
+  auto *cardLayout = new QVBoxLayout(card);
+  empty_ = plainLabel({}, "muted");
+  empty_->setAlignment(Qt::AlignCenter);
+  cardLayout->addWidget(empty_, 1);
+  inspector_ = new QWidget;
+  cardLayout->addWidget(inspector_, 1);
+  auto *right = new QVBoxLayout(inspector_);
+  right->setContentsMargins(0, 0, 0, 0);
+  airing_ = plainLabel({}, "muted");
+  title_ = plainLabel({}, "SectionTitle");
+  right->addWidget(airing_);
+  right->addWidget(title_);
+  auto *release = new QFrame;
+  release->setObjectName(QStringLiteral("SeriesReleaseCard"));
+  auto *releaseLayout = new QVBoxLayout(release);
+  releaseLayout->setSpacing(5);
+  auto *releaseHeader = new QHBoxLayout;
+  episodeTitle_ = plainLabel({}, "SectionTitle");
+  releaseStatus_ = plainLabel();
+  releaseStatus_->setObjectName(QStringLiteral("SeriesReleaseStatus"));
+  releaseHeader->addWidget(episodeTitle_, 1);
+  releaseHeader->addWidget(releaseStatus_, 0, Qt::AlignVCenter);
+  releaseLayout->addLayout(releaseHeader);
   details_ = plainLabel();
-  layout->addWidget(details_);
+  details_->setObjectName(QStringLiteral("SeriesEpisodeDetails"));
+  releaseLayout->addWidget(details_);
+  rule_ = plainLabel({}, "muted");
+  releaseLayout->addWidget(rule_);
   alternative_ = plainLabel();
-  layout->addWidget(alternative_);
+  releaseLayout->addWidget(alternative_);
+  auto *reviews = new QHBoxLayout;
+  approve_ = new QPushButton(tr("Use this release once"));
+  dismiss_ = new QPushButton(tr("Dismiss alternative"));
+  chooseRelease_ = new QPushButton(tr("Choose release…"));
+  reviews->addWidget(approve_);
+  reviews->addWidget(dismiss_);
+  reviews->addWidget(chooseRelease_);
+  reviews->addStretch();
+  releaseLayout->addLayout(reviews);
+  right->addWidget(release);
+
+  auto *progressHeader = new QHBoxLayout;
+  progressHeader->addWidget(plainLabel(tr("Room episodes"), "SectionTitle"), 1);
+  watchProgress_ = plainLabel({}, "muted");
+  watchProgress_->setObjectName(QStringLiteral("SeriesRoomProgress"));
+  watchProgress_->setProperty("muted", true);
+  progressHeader->addWidget(watchProgress_);
+  right->addLayout(progressHeader);
+  progress_ = new QProgressBar;
+  progress_->setAccessibleName(tr("Series episodes watched by the room"));
+  progress_->setTextVisible(false);
+  progress_->setFixedHeight(6);
+  right->addWidget(progress_);
+  episodes_ = new QListWidget;
+  episodes_->setObjectName(QStringLiteral("SeriesRoomEpisodes"));
+  episodes_->setAccessibleName(tr("Series episodes and room watch status"));
+  episodes_->setWordWrap(true);
+  episodes_->setAlternatingRowColors(true);
+  episodes_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  right->addWidget(episodes_, 1);
+
   auto *tools = new QHBoxLayout;
-  add_ = new QPushButton(tr("Follow a series…"));
-  add_->setObjectName(QStringLiteral("primary"));
-  refresh_ = new QPushButton(tr("Refresh"));
   check_ = new QPushButton(tr("Check now"));
   pause_ = new QPushButton(tr("Pause"));
+  remove_ = new QPushButton(tr("Remove follow"));
+  remove_->setObjectName(QStringLiteral("RemoveCompletedSeriesFollow"));
   more_ = new QToolButton;
   more_->setText(tr("More"));
   more_->setPopupMode(QToolButton::InstantPopup);
   auto *menu = new QMenu(more_);
   more_->setMenu(menu);
-  for (auto *widget : {add_, refresh_, check_, pause_})
+  for (auto *widget : {check_, pause_, remove_})
     tools->addWidget(widget);
   tools->addWidget(more_);
   tools->addStretch();
-  layout->addLayout(tools);
-  auto *reviews = new QHBoxLayout;
-  approve_ = new QPushButton(tr("Use this release once"));
-  dismiss_ = new QPushButton(tr("Dismiss alternative"));
-  reviews->addWidget(approve_);
-  reviews->addWidget(dismiss_);
-  reviews->addStretch();
-  layout->addLayout(reviews);
+  right->addLayout(tools);
+  split->addWidget(card);
+  split->setStretchFactor(0, 1);
+  split->setStretchFactor(1, 1);
+  layout->addWidget(split, 1);
   auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
   layout->addWidget(buttons);
   connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
   connect(list_, &QListWidget::currentItemChanged, this, &SeriesManagerDialog::updateActions);
+  connect(filters_, &QTabBar::currentChanged, this, [this] {
+    updateRows(items_);
+    updateActions();
+  });
   connect(refresh_, &QPushButton::clicked, this, &SeriesManagerDialog::load);
   connect(add_, &QPushButton::clicked, this, [this] { openFollow(); });
   connect(check_, &QPushButton::clicked, this, [this] { action(QStringLiteral("check")); });
@@ -459,6 +624,15 @@ SeriesManagerDialog::SeriesManagerDialog(RoomClient &rooms, QString room, QWidge
     const auto status = selected().value(QStringLiteral("status")).toString();
     action(status == QStringLiteral("active") ? QStringLiteral("pause") : QStringLiteral("resume"));
   });
+  connect(remove_, &QPushButton::clicked, this, [this] {
+    const auto item = selected();
+    if (item.value(QStringLiteral("canRemove")).toBool() &&
+        QMessageBox::question(this, tr("Remove completed follow?"),
+                              tr("This removes the follow from Series. Its episodes and Watched history stay in the room."),
+                              QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes)
+      action(QStringLiteral("remove-completed"), {}, item);
+  });
+  connect(chooseRelease_, &QPushButton::clicked, this, [this] { openFollow(selected()); });
   connect(menu, &QMenu::aboutToShow, this, &SeriesManagerDialog::showActions);
   connect(approve_, &QPushButton::clicked, this, [this] {
     const auto item = selected();
@@ -466,7 +640,7 @@ SeriesManagerDialog::SeriesManagerDialog(RoomClient &rooms, QString room, QWidge
     if (!proposal.isEmpty() && currentHost(rooms_, room_) &&
         QMessageBox::question(
             this, tr("Use this release once?"),
-            tr("Add this alternate release to the room. Later episodes will use the original rule.")) ==
+            tr("Add this release to the room. Later episodes will use the original release rule.")) ==
             QMessageBox::Yes)
       action(QStringLiteral("approve-alternate"),
              {{QStringLiteral("alternativeId"), proposal.value(QStringLiteral("id"))}}, item);
@@ -477,8 +651,14 @@ SeriesManagerDialog::SeriesManagerDialog(RoomClient &rooms, QString room, QWidge
       action(QStringLiteral("dismiss-alternate"), {{QStringLiteral("alternativeId"), id}});
   });
   connect(&rooms_, &RoomClient::changed, this, [this](const QString &key) {
-    if (key == room_)
-      updateActions();
+    if (key != room_)
+      return;
+    const auto revision = rooms_.room(room_).value(QStringLiteral("revision")).toInteger(-1);
+    if (roomRevision_ == revision)
+      return;
+    roomRevision_ = revision;
+    updateRows(items_);
+    updateActions();
   });
   connect(&rooms_, &RoomClient::seriesFollowsChanged, this, [this](const QString &key, const QJsonObject &result) {
     if (key == room_) {
@@ -525,22 +705,68 @@ void SeriesManagerDialog::applyList(const QJsonObject &result) {
 }
 
 void SeriesManagerDialog::updateRows(const QJsonArray &items) {
-  const auto before = selected().value(QStringLiteral("id")).toString();
+  const auto before = list_->currentItem() ? list_->currentItem()->data(Qt::UserRole).toString() : QString{};
   const QSignalBlocker blocker(list_);
   items_ = items;
-  list_->clear();
-  int current = 0;
+  int index = 0;
+  int current = -1;
   for (const auto value : items_) {
     const auto item = value.toObject();
     const auto id = item.value(QStringLiteral("id")).toString();
     const auto title = item.value(QStringLiteral("title")).toString();
-    auto *row = new QListWidgetItem(tr("%1 · %2").arg(title, statusLabel(item)), list_);
-    row->setData(Qt::UserRole, id);
-    row->setToolTip(QStringLiteral("<p>") + title.toHtmlEscaped() + QStringLiteral("</p>"));
+    const auto episodes = seriesEpisodes(rooms_, room_, item);
+    const int queued = std::count_if(episodes.cbegin(), episodes.cend(), queuedInRoom);
+    const int watched = std::count_if(episodes.cbegin(), episodes.cend(), watchedInRoom);
+    const auto state = item.value(QStringLiteral("status")).toString();
+    const bool finished = state == QStringLiteral("finished");
+    const auto filter = filters_->currentIndex();
+    if ((filter == ToWatch && queued == 0) || (filter == NeedsAttention && !needsAttention(item)) ||
+        (filter == Completed && !finished))
+      continue;
+    QString episodeStatus;
+    if (finished) {
+      const auto finale = item.value(QStringLiteral("finalEpisode")).toInt();
+      const auto entry = std::find_if(episodes.cbegin(), episodes.cend(),
+                                      [finale](const EpisodeStatus &episode) { return episode.number == finale; });
+      episodeStatus = entry == episodes.cend() ? tr("Follow complete")
+                      : watchedInRoom(*entry) ? tr("Finale watched")
+                      : queuedInRoom(*entry)  ? tr("Finale in queue")
+                                              : tr("Follow complete");
+    } else {
+      const int episode = listedEpisode(item);
+      episodeStatus = state == QStringLiteral("stopped") || episode <= 0
+                          ? statusLabel(item)
+                          : tr("Episode %1 · %2").arg(episode).arg(statusLabel(item));
+    }
+    QStringList progress;
+    if (queued > 0)
+      progress.append(tr("%n to watch", nullptr, queued));
+    else if (watched > 0)
+      progress.append(finished ? tr("Watched in the room") : tr("Caught up on queued episodes"));
+    const auto airing = broadcastLabel(item);
+    if (!airing.isEmpty())
+      progress.append(airing);
+    auto text = title + QLatin1Char('\n') + episodeStatus;
+    if (!progress.isEmpty())
+      text += QLatin1Char('\n') + progress.join(QStringLiteral(" · "));
+    auto *row = list_->item(index);
+    if (!row)
+      row = new QListWidgetItem(list_);
+    row->setSizeHint(QSize(0, list_->fontMetrics().lineSpacing() * 3 + 14));
+    if (row->data(Qt::UserRole).toString() != id || row->text() != text) {
+      row->setText(text);
+      row->setData(Qt::UserRole, id);
+      row->setToolTip(QStringLiteral("<p>") + text.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")) +
+                      QStringLiteral("</p>"));
+    }
     if (id == before)
-      current = list_->count() - 1;
+      current = index;
+    ++index;
   }
-  list_->setCurrentRow(list_->count() ? current : -1);
+  while (list_->count() > index)
+    delete list_->takeItem(index);
+  if (list_->currentRow() != current || current < 0)
+    list_->setCurrentRow(index ? std::max(0, current) : -1);
 }
 
 QJsonObject SeriesManagerDialog::selected() const {
@@ -566,43 +792,143 @@ void SeriesManagerDialog::updateActions() {
   const bool ready = enabled_ && connected && !busy_ && !loading_;
   const auto proposal = item.value(QStringLiteral("alternative")).toObject();
   const bool awaiting = !proposal.isEmpty() && active;
+  const bool review = active && item.value(QStringLiteral("releaseReview")).isString();
+  const bool completed = status == QStringLiteral("finished");
   add_->setEnabled(ready);
   refresh_->setEnabled(connected && !busy_ && !loading_);
   check_->setEnabled(ready && active && !settingUp);
   pause_->setText(stopped ? tr("Follow again") : paused ? tr("Resume") : tr("Pause"));
   pause_->setEnabled(ready && (active || paused || stopped));
+  pause_->setVisible(!completed);
+  check_->setVisible(!completed);
+  more_->setVisible(!completed);
   more_->setEnabled(ready && (active || paused));
+  remove_->setVisible(completed && item.value(QStringLiteral("canRemove")).toBool());
+  remove_->setEnabled(ready && completed);
   const bool host = awaiting && currentHost(rooms_, room_);
   approve_->setVisible(host);
   dismiss_->setVisible(host);
   approve_->setEnabled(ready && host);
   dismiss_->setEnabled(ready && host);
+  chooseRelease_->setVisible(review && !awaiting);
+  chooseRelease_->setEnabled(ready && review);
   alternative_->setText(
       awaiting
-          ? tr("Alternative awaiting host review: %1").arg(proposal.value(QStringLiteral("title")).toString())
+          ? tr("Release awaiting host review: %1").arg(proposal.value(QStringLiteral("title")).toString())
           : QString());
   alternative_->setVisible(awaiting);
+  inspector_->setVisible(!item.isEmpty());
+  empty_->setVisible(item.isEmpty());
   if (item.isEmpty()) {
-    details_->clear();
+    empty_->setText(loading_ ? tr("Loading follows…") : filters_->currentIndex() == Completed
+                         ? tr("No completed follows.")
+                         : tr("No series in this view."));
     return;
   }
+  title_->setText(item.value(QStringLiteral("title")).toString());
+  airing_->setText(broadcastLabel(item));
+  airing_->setVisible(!airing_->text().isEmpty());
+  const int episode = listedEpisode(item);
+  const int finale = item.value(QStringLiteral("finalEpisode")).toInt();
+  episodeTitle_->setText(completed ? (finale > 0 ? tr("Finale · Episode %1").arg(finale) : tr("Finale"))
+                        : stopped || episode <= 0 ? tr("Release status") : tr("Episode %1").arg(episode));
+  releaseStatus_->setText(statusLabel(item));
+  setSeriesTone(releaseStatus_, completed ? "good" : (review || awaiting || needsAttention(item)) ? "review" : "neutral");
+
+  QStringList details;
   const auto message = item.value(QStringLiteral("error")).toString();
-  QString details =
-      tr("%1\nRelease rule: %2").arg(statusLabel(item), item.value(QStringLiteral("anchorTitle")).toString());
-  if (settingUp && active)
-    details += tr("\nNext verification attempt: %1")
-                   .arg(localTime(item.value(QStringLiteral("nextCheckAt")), tr("Pending")));
-  else if (!settingUp && (active || paused))
-    details += tr("\nNext episode: %1 · Airtime: %2\nLast check: %3 · Next check: %4")
-                   .arg(item.value(QStringLiteral("nextEpisode")).toInt())
-                   .arg(localTime(item.value(QStringLiteral("expectedAirAt")), tr("Unknown")),
-                        localTime(item.value(QStringLiteral("lastCheckedAt")), tr("Pending")),
-                        localTime(item.value(QStringLiteral("nextCheckAt")), tr("Not scheduled")));
-  if (item.value(QStringLiteral("finalEpisode")).isDouble())
-    details += tr("\nFinal release episode: %1").arg(item.value(QStringLiteral("finalEpisode")).toInt());
+  const auto expected = item.value(QStringLiteral("expectedAirAt"));
+  const auto previous = item.value(QStringLiteral("previousExpectedAirAt"));
+  const auto pendingTitle = item.value(QStringLiteral("pendingEpisodeTitle")).toString();
   if (!message.isEmpty())
-    details += QLatin1Char('\n') + message;
-  details_->setText(details);
+    details.append(message);
+  if (!pendingTitle.isEmpty())
+    details.append(tr("Found release: %1").arg(pendingTitle));
+  if (!settingUp && (active || paused) && expected.isDouble()) {
+    details.append(item.value(QStringLiteral("airtimeManual")).toBool()
+                       ? tr("Room airtime: %1").arg(localTime(expected, tr("Unknown")))
+                       : tr("Estimated airtime: %1").arg(localTime(expected, tr("Unknown"))));
+    if (previous.isDouble())
+      details.append(tr("Previous airtime: %1").arg(localTime(previous, tr("Unknown"))));
+    if (active && expected.toInteger() <= QDateTime::currentMSecsSinceEpoch() && message.isEmpty() &&
+        !awaiting && pendingTitle.isEmpty())
+      details.append(tr("WatchPair has yet to confirm a matching release."));
+  }
+  if (settingUp && active)
+    details.append(tr("Next verification attempt: %1")
+                       .arg(localTime(item.value(QStringLiteral("nextCheckAt")), tr("Pending"))));
+  else if (!settingUp && (active || paused))
+    details.append(tr("Last check: %1 · Next check: %2")
+                       .arg(localTime(item.value(QStringLiteral("lastCheckedAt")), tr("Pending")),
+                            localTime(item.value(QStringLiteral("nextCheckAt")), tr("Not scheduled"))));
+  if (completed) {
+    const auto episodes = seriesEpisodes(rooms_, room_, item);
+    const auto entry = std::find_if(episodes.cbegin(), episodes.cend(),
+                                    [finale](const EpisodeStatus &value) { return value.number == finale; });
+    if (entry == episodes.cend() || (!watchedInRoom(*entry) && !queuedInRoom(*entry)))
+      details.append(tr("The follow has ended. The finale has no active room entry."));
+    else if (watchedInRoom(*entry))
+      details.append(tr("The room watched the finale on %1.")
+                         .arg(localTime(entry->entry.value(QStringLiteral("watchedAt")), tr("an unknown date"))));
+    else
+      details.append(tr("The finale is in the room queue."));
+  }
+  details_->setText(details.join(QLatin1Char('\n')));
+  details_->setVisible(!details.isEmpty());
+  const auto rule = item.value(QStringLiteral("anchorTitle")).toString();
+  const auto groupEnd = rule.startsWith(QLatin1Char('[')) ? rule.indexOf(QLatin1Char(']')) : -1;
+  rule_->setText(groupEnd > 1 ? tr("Preferred group: %1").arg(rule.mid(1, groupEnd - 1))
+                             : tr("Release rule: %1").arg(rule));
+  rule_->setToolTip(QStringLiteral("<p>") + rule.toHtmlEscaped() + QStringLiteral("</p>"));
+  rule_->setVisible(!rule.isEmpty());
+  updateEpisodeView(item);
+}
+
+void SeriesManagerDialog::updateEpisodeView(const QJsonObject &item) {
+  const auto tracked = seriesEpisodes(rooms_, room_, item);
+  const auto playback = rooms_.room(room_).value(QStringLiteral("playback")).toObject();
+  const auto playing = playback.value(QStringLiteral("paused")).toBool(true)
+                           ? QString{} : playback.value(QStringLiteral("entryId")).toString();
+  const QString follow = item.value(QStringLiteral("id")).toString();
+  int index = 0, watched = 0, queued = 0;
+  const auto add = [this, &index, &follow](int number, const QString &state, const QJsonObject &entry = {}) {
+    const auto label = entry.value(QStringLiteral("label")).toString();
+    auto *row = episodes_->item(index++);
+    if (!row)
+      row = new QListWidgetItem(episodes_);
+    const auto text = tr("Episode %1 · %2").arg(number).arg(state);
+    if (row->text() != text || row->data(Qt::UserRole).toString() != follow) {
+      row->setText(text);
+      row->setData(Qt::UserRole, follow);
+      row->setToolTip(label.isEmpty() ? QString{} : QStringLiteral("<p>") + label.toHtmlEscaped() + QStringLiteral("</p>"));
+    }
+  };
+  for (const auto &episode : tracked) {
+    if (watchedInRoom(episode)) {
+      ++watched;
+      add(episode.number, tr("Watched"), episode.entry);
+    } else if (queuedInRoom(episode)) {
+      ++queued;
+      add(episode.number, episode.entry.value(QStringLiteral("id")).toString() == playing ? tr("Playing in the room")
+                                                                                       : tr("In queue"), episode.entry);
+    } else {
+      add(episode.number, tr("Removed from queue"), episode.entry);
+    }
+  }
+  const auto status = item.value(QStringLiteral("status")).toString();
+  const int next = listedEpisode(item);
+  if ((status == QStringLiteral("active") || status == QStringLiteral("paused")) && next > 0 &&
+      std::none_of(tracked.cbegin(), tracked.cend(),
+                   [next](const EpisodeStatus &episode) { return episode.number == next; }))
+    add(next, statusLabel(item));
+  while (episodes_->count() > index)
+    delete episodes_->takeItem(index);
+  watchProgress_->setText(watched + queued > 0 ? tr("%1 of %2 watched").arg(watched).arg(watched + queued)
+                                               : tr("No tracked episodes in the room"));
+  progress_->setRange(0, std::max(1, watched + queued));
+  progress_->setValue(watched);
+  progress_->setVisible(watched + queued > 0);
+  episodes_->setVisible(index > 0);
 }
 
 void SeriesManagerDialog::action(const QString &name, QJsonObject body, QJsonObject item) {
@@ -621,12 +947,28 @@ void SeriesManagerDialog::action(const QString &name, QJsonObject body, QJsonObj
       room_, item.value(QStringLiteral("id")).toString(), body, this,
       [this](const QJsonObject &result, const QString &error) {
         busy_ = false;
-        const auto item = result.value(QStringLiteral("item")).toObject();
-        if (error.isEmpty() && !item.isEmpty()) {
+        const auto removedId = result.value(QStringLiteral("removedId")).toString();
+        auto item = result.value(QStringLiteral("item")).toObject();
+        if (error.isEmpty() && !removedId.isEmpty()) {
           auto next = items_;
           for (qsizetype row = 0; row < next.size(); ++row) {
-            if (next[row].toObject().value(QStringLiteral("id")) == item.value(QStringLiteral("id"))) {
-              next.replace(row, item);
+            if (next[row].toObject().value(QStringLiteral("id")).toString() == removedId) {
+              next.removeAt(row);
+              break;
+            }
+          }
+          updateRows(next);
+          feedback_->setText(tr("Follow removed. Room episodes and Watched history were kept."));
+        } else if (error.isEmpty() && !item.isEmpty()) {
+          auto next = items_;
+          for (qsizetype row = 0; row < next.size(); ++row) {
+            const auto prior = next[row].toObject();
+            if (prior.value(QStringLiteral("id")) == item.value(QStringLiteral("id"))) {
+              if (prior.value(QStringLiteral("revision")).toInteger() <= item.value(QStringLiteral("revision")).toInteger()) {
+                if (prior.contains(QStringLiteral("episodes")) && !item.contains(QStringLiteral("episodes")))
+                  item.insert(QStringLiteral("episodes"), prior.value(QStringLiteral("episodes")));
+                next.replace(row, item);
+              }
               break;
             }
           }

@@ -30,6 +30,7 @@ public:
   QJsonObject entry(const QString &key, const QString &entryId) const;
   QJsonObject credential(const QString &key) const;
   bool connected(const QString &key) const;
+  bool canContinuePlayback(const QString &key) const;
   bool clockReady(const QString &key) const;
   QString connectionState(const QString &key) const;
   double serverNow(const QString &key) const;
@@ -83,11 +84,12 @@ signals:
 private:
   struct Connection {
     QJsonObject credential, snapshot;
+    QString playbackConnectionId;
     std::unique_ptr<QWebSocket> socket;
     QHash<QString, int> entryIndexes;
     quint64 epoch = 0;
     quint64 historyEpoch = 0;
-    qint64 retryAt = 0, lastPong = 0, lastCache = 0;
+    qint64 retryAt = 0, lastContact = 0, lastCache = 0, playbackContinuationUntil = 0;
     int attempts = 0;
     double offset = 0, bestRtt = 1e20;
     QList<QPair<double, double>> clockSamples;
@@ -108,6 +110,7 @@ private:
   void provideSeriesResponse(const QString &key, quint64 epoch, const QJsonObject &event);
   void syncSeriesPreference(Connection &connection);
   void begin(const QString &key);
+  void allowPlaybackContinuation(Connection &connection);
   void tick();
   void message(const QString &key, quint64 epoch, const QString &text);
   void apply(const QString &key, const QJsonObject &data, bool snapshot);

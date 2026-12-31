@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { Store, type Save } from './store.js';
 import {
   PROTOCOL, LIMITS, DomainError, envelopeSchema, requireThat, coverageSeconds, mergeCoverage, timelinePosition,
-  fileSchema, sourceSchema, type Room, type Member, type Entry, type Envelope, type Status,
+  fileSchema, sourceSchema, type Room, type Member, type Entry, type Envelope, type Status, type Live,
   type History, type Change, type FileDescriptor, type Source,
 } from './protocol.js';
 import type { SeriesSave } from './series-state.js';
@@ -20,6 +20,14 @@ const freshPlayback = (now: number): Room['playback'] => ({
   entryId: null, generation: 0, position: 0, anchor: now, paused: true, requested: false,
   startsAt: null, rate: 1, reason: 'Choose an episode', audio: 'auto', subtitle: 'off', subtitleDelay: 0, subtitleTransition: false,
 });
+const FRESH_STATUS_MS = 1250;
+const PLAYBACK_GRACE_MS = 5000;
+const TRANSPORT_GRACE_MS = 3000;
+
+function liveExpired(live: Live, now: number) {
+  return now - live.lastSeen >= PLAYBACK_GRACE_MS ||
+    (live.interruptedAt !== undefined && now - live.interruptedAt >= TRANSPORT_GRACE_MS);
+}
 type Ack = { operationId: string; revision: number; queueRevision: number; replayed: boolean; secret?: string; secretCurrent?: boolean };
 
 export class Engine extends EventEmitter {
@@ -145,6 +153,11 @@ export class Engine extends EventEmitter {
         this.emit('seriesEpisodeAdded', room.id, source.id);
     this.emit('seriesChanged', room.id);
   }
+  removeFinishedSeries(roomId: string, id: string, revision: number) {
+    this.store.removeFinishedSeries(roomId, id, revision);
+    this.emit('seriesChanged', roomId);
+  }
+
   private state(room: Room) {
     return { id: room.id, name: room.name, hostId: room.hostId, successorId: room.successorId,
       inviteVersion: hash(room.inviteHash), recoveryVersion: hash(room.recoveryHash),
@@ -215,14 +228,22 @@ export class Engine extends EventEmitter {
     }
     return { roomId: id, memberId: original.hostId, token, recovery: newRecovery };
   }
-  connect(id: string, memberId: string) {
+  connect(id: string, memberId: string, previousConnectionId?: string) {
     const room = this.runtimeCopy(this.room(id)), member = this.member(room, memberId), connectionId = randomUUID();
-    member.live = { connectionId, lastSeen: this.now(), status: null, statusAt: this.now(), coveragePosition: null, coverageAt: this.now() };
+    const now = this.now(), before = member.live;
+    const resume = before && before.connectionId === previousConnectionId && !liveExpired(before, now);
+    member.live = { connectionId, lastSeen: now, status: resume ? before.status : null,
+      statusAt: resume ? before.statusAt : now, coveragePosition: null, coverageAt: now };
     const changed = this.reconcile(room);
     if (changed) { ++room.revision; this.store.save(room, this.now()); }
     this.rooms.set(id, room);
     this.notify(room, changed ? 'state' : 'presence', changed ? this.state(room) : { member: this.publicMember(member), serverTime: this.now() });
     return connectionId;
+  }
+  interrupt(id: string, memberId: string, connectionId: string) {
+    const live = this.rooms.get(id)?.members.find(member => member.id === memberId)?.live;
+    if (!live || live.connectionId !== connectionId) return;
+    live.interruptedAt ??= this.now();
   }
   disconnect(id: string, memberId: string, connectionId: string) {
     const original = this.rooms.get(id); if (!original) return;
@@ -277,7 +298,8 @@ export class Engine extends EventEmitter {
     for (const member of required) {
       const live = member.live, status = live?.status;
       if (!live || !status || status.entryId !== entry.id || status.identity !== entry.mediaId ||
-          status.generation !== p.generation || status.tracksKnown !== true || this.now() - live.statusAt > 1250) continue;
+          status.generation !== p.generation || status.tracksKnown !== true ||
+          live.interruptedAt !== undefined || this.now() - live.statusAt > FRESH_STATUS_MS) continue;
       if (!status.subtitles.includes(p.subtitle)) {
         p.subtitle = 'off'; p.subtitleDelay = 0; p.subtitleTransition = false;
         this.invalidate(room, this.position(room), 'Subtitles off for this episode');
@@ -290,13 +312,15 @@ export class Engine extends EventEmitter {
       this.invalidate(room, this.position(room), 'Applying subtitles for this episode');
     }
   }
-  private ready(room: Room, member: Member) {
-    const status = member.live?.status, p = room.playback;
+  private ready(room: Room, member: Member, maintainPlayback = false) {
+    const live = member.live, status = live?.status, p = room.playback, now = this.now();
+    const running = maintainPlayback && !p.paused && (p.startsAt === null || p.startsAt <= now);
     const entry = room.entries.find(e => e.id === p.entryId);
-    return !!(entry && !p.subtitleTransition && status && status.entryId === entry.id && status.generation === p.generation &&
+    return !!(entry && !p.subtitleTransition && live && status && status.entryId === entry.id && status.generation === p.generation &&
       status.ready && status.identity === entry.mediaId &&
-      this.now() - member.live!.statusAt <= 1250 &&
-      Math.abs(status.position - timelinePosition(p, p.paused ? this.now() : member.live!.statusAt, entry.duration)) <= 0.75 &&
+      !liveExpired(live, now) && (running || live.interruptedAt === undefined) &&
+      now - live.statusAt <= (running ? PLAYBACK_GRACE_MS : FRESH_STATUS_MS) &&
+      Math.abs(status.position - timelinePosition(p, live.statusAt, entry.duration)) <= 0.75 &&
       (!entry.duration || !status.duration || Math.abs(entry.duration - status.duration) <= 0.5) &&
       (p.audio === 'auto' || status.audio.includes(p.audio)) && (p.subtitle === 'off' || status.subtitles.includes(p.subtitle)));
   }
@@ -307,7 +331,7 @@ export class Engine extends EventEmitter {
     if (!this.member(room, room.hostId).live) this.freeze(room, 'Host disconnected');
     else {
       const required = room.members.filter(m => m.watch === 'active');
-      const waiting = required.find(m => !this.ready(room, m));
+      const waiting = required.find(m => !this.ready(room, m, true));
       if (!required.length) this.freeze(room, 'Join watch to start playback');
       else if (waiting) {
         const status = waiting.live?.status;
@@ -518,10 +542,12 @@ export class Engine extends EventEmitter {
     const room = this.runtimeCopy(this.room(id)), member = this.member(room, memberId), live = member.live;
     requireThat(live?.connectionId === connectionId, 'CONNECTION_REPLACED', 'A newer connection replaced this device.', 401);
     const previousStatus = live.status, now = this.now(); live.lastSeen = now;
-    if (status.generation !== room.playback.generation || status.entryId !== room.playback.entryId) {
+    const sampledAt = Math.min(now, status.reportedAt ?? now);
+    if (status.generation !== room.playback.generation || status.entryId !== room.playback.entryId ||
+        now - sampledAt >= PLAYBACK_GRACE_MS) {
       this.rooms.set(id, room); return;
     }
-    live.status = status; live.statusAt = now;
+    live.status = status; live.statusAt = sampledAt;
     const plan: Save = { entries: [], history: [] };
     let changed = false;
     if (member.watch === 'staging' && this.ready(room, member)) { member.watch = 'active'; changed = true; }
@@ -531,10 +557,10 @@ export class Engine extends EventEmitter {
     if (entry) room.entries[entryIndex] = entry;
     if (entry && status.entryId === entry.id && status.generation === p.generation && status.identity === entry.mediaId) {
       if (entry.duration === null && status.duration && status.duration > 0) { entry.duration = status.duration; changed = true; plan.entries!.push(entry); }
-      const elapsed = (now - live.coverageAt) / 1000;
+      const elapsed = (sampledAt - live.coverageAt) / 1000;
       if (room.reporterId === memberId && member.watch === 'active' && !p.paused && status.ready && previousStatus?.generation === p.generation &&
         live.coveragePosition !== null && elapsed > 0 && status.position >= live.coveragePosition &&
-        status.position - live.coveragePosition <= elapsed * p.rate + 0.5 && Math.abs(status.position - this.position(room, now)) <= 1.5 && entry.duration) {
+        status.position - live.coveragePosition <= elapsed * p.rate + 0.5 && Math.abs(status.position - this.position(room, sampledAt)) <= 1.5 && entry.duration) {
         entry.coverage = mergeCoverage(entry.coverage, live.coveragePosition, status.position, entry.duration);
         if (entry.watchedAt === null && coverageSeconds(entry.coverage) > entry.duration * 0.5) {
           const history = this.complete(room, entry, 'automatic'); if (history) plan.history!.push(history);
@@ -542,7 +568,7 @@ export class Engine extends EventEmitter {
         }
         plan.entries!.push(entry);
       }
-      live.coveragePosition = p.paused || !status.ready ? null : status.position; live.coverageAt = now;
+      live.coveragePosition = p.paused || !status.ready ? null : status.position; live.coverageAt = sampledAt;
     } else { live.coveragePosition = null; live.coverageAt = now; }
     changed = this.reconcile(room) || changed;
     if (changed) {
@@ -563,9 +589,9 @@ export class Engine extends EventEmitter {
   tick() {
     const now = this.now();
     for (const room of this.rooms.values()) {
-      for (const member of room.members) if (member.live && now - member.live.lastSeen > 3000) this.disconnect(room.id, member.id, member.live.connectionId);
+      for (const member of room.members) if (member.live && liveExpired(member.live, now)) this.disconnect(room.id, member.id, member.live.connectionId);
       const currentRoom = this.room(room.id);
-      if (!currentRoom.playback.paused && currentRoom.members.some(m => m.watch === 'active' && !this.ready(currentRoom, m))) {
+      if (!currentRoom.playback.paused && currentRoom.members.some(m => m.watch === 'active' && !this.ready(currentRoom, m, true))) {
         // Clone only on a transition; ordinary ticks never copy a large pack.
         const next = structuredClone(currentRoom);
         if (this.reconcile(next)) { ++next.revision; this.store.save(next, now); this.rooms.set(next.id,next); this.notify(next,'state',this.state(next)); }
