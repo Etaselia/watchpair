@@ -8,7 +8,7 @@ def sha(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def validate_windows_overrides(manifest, bundle, project, source_archives):
+def validate_windows_overrides(manifest, bundle, project, source_archives, *, recipe_snapshot=None):
     """Return verified receipt paths to include in either source-kit format.
 
     source_archives contains name/sha256 pairs from an already verified base
@@ -17,6 +17,8 @@ def validate_windows_overrides(manifest, bundle, project, source_archives):
     overrides = manifest.get('runtimeOverrides', [])
     if (bundle / 'watchpair-libtorrent-build.json').exists() and not overrides:
         raise ValueError('The native build receipt is missing from the runtime overrides')
+    if recipe_snapshot is not None and (len(overrides) != 1 or recipe_snapshot.is_symlink() or not recipe_snapshot.is_file()):
+        raise ValueError('Use one regular file for the recipe of the reused native override')
     inputs, seen = [], set()
     for override in overrides:
         if (override.get('file') != 'libtorrent-rasterbar.dll'
@@ -31,7 +33,7 @@ def validate_windows_overrides(manifest, bundle, project, source_archives):
         if native_file.is_symlink() or native_receipt.is_symlink():
             raise ValueError('A native override cannot be a symlink')
         build = json.loads(native_receipt.read_text(encoding='utf-8-sig'))
-        recipe = project.parent / override['recipe']
+        recipe = recipe_snapshot if recipe_snapshot is not None else project.parent / override['recipe']
         if (build.get('format') != 1 or build.get('complete') is not True
                 or build.get('upstreamVersion') != '2.1.2'
                 or build.get('asioThreadBackend') != 'pthread'
