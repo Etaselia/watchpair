@@ -16,7 +16,7 @@ import { SpanKind, type SpanContext } from '@opentelemetry/api';
 import { currentTrace, extractTrace, inSpan, traceEvent, traceHeader } from './tracing.js';
 
 const name = z.string().trim().min(1).max(100).refine(v => !/[\x00-\x1f\x7f]/.test(v));
-export const VERSION = '2.0.6';
+export const VERSION = '2.0.7';
 const MAX_COMMAND_BYTES = 12 * 1024 * 1024;
 const capability = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const createBody = z.object({ name, memberName: name, retryKey: capability }).strict();
@@ -34,7 +34,7 @@ const seasonQuery = z.object({ year: z.coerce.number().int().min(1900).max(2100)
 const seriesConfirm = z.object({ draftId: z.string().uuid(), expectedAirAt: seriesAirtime.optional(),
   finalEpisode: episodeNumber.nullable().optional(), catalogEpisode: episodeNumber.optional() }).strict();
 const seriesAction = z.object({ revision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
-  action: z.enum(['pause', 'resume', 'stop', 'check', 'skip', 'approve-alternate', 'dismiss-alternate', 'set-airtime', 'set-finale', 'replace-source', 'link-existing']),
+  action: z.enum(['pause', 'resume', 'stop', 'check', 'skip', 'approve-alternate', 'dismiss-alternate', 'set-airtime', 'set-finale', 'replace-source', 'link-existing', 'remove-completed']),
   expectedAirAt: seriesAirtime.optional(), finalEpisode: episodeNumber.nullable().optional(), alternativeId: z.string().uuid().optional(),
   draftId: z.string().uuid().optional(), entryId: seriesEntryId.optional() }).strict();
 type Socket = { ws: WebSocket; roomId: string; memberId: string; token: string; connectionId: string;
@@ -259,7 +259,9 @@ export async function buildServer(options: ServerOptions = {}) {
   });
   app.get('/v2/rooms/:roomId/events', { websocket: true, preValidation: async request => { auth(request); } }, (ws, request) => {
     const id = roomId(request), credential = token(request), memberId = auth(request).id;
-    const connectionId = engine.connect(id, memberId);
+    const canResume = request.headers['x-watchpair-playback-resume'] === '1';
+    const resume = canResume ? z.string().uuid().safeParse(request.headers['x-watchpair-resume-connection']) : undefined;
+    const connectionId = engine.connect(id, memberId, resume?.data);
     for (const old of sockets) if (old.roomId === id && old.memberId === memberId) old.ws.close(4001, 'Connected from another session');
     const connection: Socket = { ws, roomId: id, memberId, token: credential, connectionId,
       helpsSeries: request.headers['x-watchpair-series-metadata'] === '1',
@@ -296,14 +298,18 @@ export async function buildServer(options: ServerOptions = {}) {
         send(ws, { type: 'error', error: { code: error instanceof DomainError ? error.code : 'INVALID_STATUS', message: error instanceof DomainError ? error.message : 'Send a valid version 2 status message.' } });
       }
     });
-    ws.on('close', () => {
+    ws.on('close', code => {
       sockets.delete(connection);
       if (closing) return;
       series?.desktopOffline(connectionId);
-      try { engine.disconnect(id, memberId, connectionId); } catch (error) { app.log.error({ err: error }, 'Could not checkpoint a disconnection'); }
+      try {
+        if (canResume && (code === 1005 || code === 1006)) engine.interrupt(id, memberId, connectionId);
+        else engine.disconnect(id, memberId, connectionId);
+      } catch (error) { app.log.error({ err: error }, 'Could not checkpoint a disconnection'); }
     });
-    ws.on('error', () => ws.close());
-    send(ws, { type: 'snapshot', revision: engine.room(id).revision, data: engine.snapshot(id), seriesPreference: !!series });
+    ws.on('error', () => ws.terminate());
+    send(ws, { type: 'snapshot', revision: engine.room(id).revision, data: engine.snapshot(id), seriesPreference: !!series,
+      playbackConnectionId: canResume ? connectionId : undefined });
     if (connection.helpsSeries || connection.helpsLookup) series?.desktopOnline(id);
   });
   const change = (event: Change) => {

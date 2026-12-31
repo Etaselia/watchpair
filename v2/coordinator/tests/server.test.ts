@@ -57,11 +57,70 @@ test('real WebSocket snapshots, heartbeat and credential revocation use authenti
   ws.on('message', bytes => messages.push(JSON.parse(bytes.toString())));
   await new Promise<void>((resolve, reject) => { ws!.once('open', resolve); ws!.once('error', reject); });
   await waitFor(() => messages.some(m => m.type === 'snapshot'));
+  assert.equal(messages.find(m => m.type === 'snapshot')!.playbackConnectionId, undefined);
   ws.send(JSON.stringify({ type: 'ping', clientTime: 123 })); await waitFor(() => messages.some(m => m.type === 'pong'));
   assert.equal(messages.find(m => m.type === 'pong')!.clientTime, 123);
   const closed = new Promise<number>(resolve => ws.once('close', code => resolve(code)));
   engine.recover(room.roomId, room.recovery, key());
   assert.equal(await closed, 4003);
+});
+
+test('resume-capable WebSockets ride out a transport failure but a normal close pauses the room', async t => {
+  let now = 1_800_000_000_000;
+  const { app, engine } = await buildServer({ now: () => now });
+  const sockets: WebSocket[] = [];
+  t.after(async () => { for (const ws of sockets) ws.terminate(); await app.close(); });
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  const room = engine.create('Resume room', 'Host', key());
+  const path = `/v2/rooms/${room.roomId}`;
+  const address = app.server.address(); assert.ok(address && typeof address !== 'string');
+  const playback = () => engine.room(room.roomId).playback;
+  const live = () => engine.room(room.roomId).members.find(member => member.id === room.memberId)?.live;
+  const connect = async (previous?: string) => {
+    const messages: { type: string; playbackConnectionId?: string }[] = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${address.port}${path}/events`, { headers: {
+      ...headers, authorization: `Bearer ${room.token}`, 'x-watchpair-playback-resume': '1',
+      ...(previous ? { 'x-watchpair-resume-connection': previous } : {}),
+    } });
+    sockets.push(ws);
+    ws.on('message', bytes => messages.push(JSON.parse(bytes.toString())));
+    await new Promise<void>((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+    await waitFor(() => messages.some(message => message.type === 'snapshot'));
+    const connection = messages.find(message => message.type === 'snapshot')!.playbackConnectionId;
+    assert.ok(connection);
+    assert.equal(connection, live()?.connectionId);
+    return { ws, messages, connection };
+  };
+  const original = await connect();
+  const command = (command: object) => engine.command(room.roomId, room.memberId, {
+    operationId: randomUUID(), queueRevision: engine.room(room.roomId).queueRevision,
+    generation: playback().generation, command,
+  });
+  command({ type: 'queue.add',
+    source: { id: 'pack', kind: 'torrent', label: 'Show', uri: 'magnet:?xt=urn:btih:fixture', identity: 'btih:fixture' },
+    files: [{ mediaId: 'media:episode', path: 'Episode.mkv', label: 'Episode', fileIndex: 0, size: 1000, duration: 100, selected: true }] });
+  command({ type: 'watch.join' }); command({ type: 'playback.play' });
+  original.ws.send(JSON.stringify({ type: 'status', generation: playback().generation, entryId: playback().entryId,
+    identity: 'media:episode', ready: true, reason: '', position: 0, duration: 100, audio: [], subtitles: [], reportedAt: now }));
+  await waitFor(() => !playback().paused);
+  const generation = playback().generation;
+
+  original.ws.terminate();
+  await waitFor(() => live()?.interruptedAt === now);
+  now += 1800; engine.tick();
+  assert.equal(playback().paused, false);
+  const resumed = await connect(original.connection);
+  assert.notEqual(resumed.connection, original.connection);
+  assert.equal(playback().generation, generation);
+  assert.equal(playback().paused, false);
+  const publicSnapshot = await app.inject({ url: path, headers: { ...headers, authorization: `Bearer ${room.token}` } });
+  assert.equal(publicSnapshot.statusCode, 200);
+  assert.equal(publicSnapshot.json().playbackConnectionId, undefined);
+
+  resumed.ws.close(1000);
+  await waitFor(() => playback().paused);
+  assert.equal(live(), null);
+  assert.ok(playback().generation > generation);
 });
 
 async function waitFor(fn: () => boolean) {

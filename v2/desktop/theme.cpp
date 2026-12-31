@@ -49,6 +49,14 @@ void installTheme() {
     QLabel#SeekPreviewTime { color: #edf3fc; font-weight: 600; }
     QLabel[tone="good"] { color: #91e0c5; background: #183831; border: 1px solid #2d594e; }
     QFrame#Card, QFrame#card { background: #131e2d; border: 1px solid #27364c; border-radius: 9px; }
+    QFrame#SeriesReleaseCard { background: #172338; border: 1px solid #293b53; border-radius: 7px; }
+    QLabel#SeriesReleaseStatus { background: #20365a; color: #b5cfff; border-radius: 5px; padding: 3px 7px; }
+    QLabel#SeriesReleaseStatus[seriesTone="review"] { background: #45351f; color: #ffcf82; }
+    QLabel#SeriesReleaseStatus[seriesTone="good"] { background: #1a3b36; color: #91e0c5; }
+    QListWidget#SeriesFollowList, QListWidget#SeriesRoomEpisodes { background: #111b29; border: 1px solid #27374f; border-radius: 6px; }
+    QListWidget#SeriesFollowList::item { padding: 4px 10px; }
+    QListWidget#SeriesFollowList::item:selected, QListWidget#SeriesRoomEpisodes::item:selected { background: #254b7e; color: #f1f6ff; }
+    QListWidget#SeriesRoomEpisodes::item { padding: 5px 8px; }
     QWidget#Topbar { background: #111b2a; border-bottom: 1px solid #243147; }
     QFrame#IssueBanner { background: #3a2c27; border-bottom: 1px solid #684b40; }
     QFrame#Banner { background: #382e23; border: 1px solid #66503b; border-radius: 7px; }

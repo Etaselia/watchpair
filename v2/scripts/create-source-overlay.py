@@ -32,6 +32,8 @@ def main():
     parser.add_argument('--linux-source-delta', type=Path,
                         help='Authenticated collector cache for every changed Ubuntu source revision')
     parser.add_argument('--otel-cpp-source', type=Path, help='Pinned source archive for the optional static desktop SDK')
+    parser.add_argument('--windows-native-recipe', type=Path,
+                        help='Exact build recipe for a reused Windows native override')
     args = parser.parse_args()
     base, output = args.base_source_kit.resolve(), args.output.resolve()
     receipt = load(base / 'source-kit.json')
@@ -64,10 +66,10 @@ def main():
         raise ValueError('Linux SDK dependencies changed; collect a new complete source kit')
     linux_delta = prepare_linux_delta(base, args.linux_bundle, args.linux_source_delta)
     project = Path(__file__).resolve().parents[1]
-    override_inputs = validate_windows_overrides(
-        windows, args.windows_bundle, project,
-        [{'name': Path(row['path']).name, 'sha256': row['sha256']} for row in receipt['files']
-         if row['path'].startswith('dependencies/')])
+    source_archives = [{'name': Path(row['path']).name, 'sha256': row['sha256']} for row in receipt['files']
+                       if row['path'].startswith('dependencies/')]
+    override_inputs = validate_windows_overrides(windows, args.windows_bundle, project, source_archives,
+                                                 recipe_snapshot=args.windows_native_recipe)
     output.mkdir(parents=True)
     # Reuse the full collector's exclusion policy for profiles, outputs and keys.
     from importlib.util import spec_from_file_location, module_from_spec
@@ -95,6 +97,11 @@ def main():
                 shutil.copyfile(bundle / name, output / 'build-inputs' / f'{label}-{name}')
     for file in override_inputs:
         shutil.copyfile(file, output / 'build-inputs' / f'windows-{file.name}')
+    if args.windows_native_recipe is not None:
+        target = output / 'build-inputs/windows-build-libtorrent-matched.ps1'
+        shutil.copyfile(args.windows_native_recipe, target)
+        validate_windows_overrides(windows, args.windows_bundle, project, source_archives,
+                                   recipe_snapshot=target)
     if linux_delta:
         for name, file in linux_delta['files'].items():
             target = output / name
@@ -116,7 +123,10 @@ def main():
         'when explicit Ubuntu revisions change; its source-kit-relative paths identify the active sources. '
         'Older unused dependency files may remain. This archive supplies the complete new '
         'application source and build inputs, replacing the old snapshot. Verify every assembled file '
-        'against source-kit.json before rebuilding. See watchpair/v2/README.md and DISTRIBUTION.md.\n',
+        'against source-kit.json before rebuilding. See watchpair/v2/README.md and DISTRIBUTION.md.\n'
+        + ('For the shipped Windows libtorrent override, use build-inputs/windows-build-libtorrent-matched.ps1 '
+           'with an explicit -SourceArchive and a fresh -BuildDirectory. Its hash is pinned by the native '
+           'build receipt.\n' if args.windows_native_recipe else ''),
         encoding='utf-8')
     retained = [row for row in receipt['files'] if row['path'].startswith('dependencies/')
                 or row['path'] == 'windows-source-receipt.json'

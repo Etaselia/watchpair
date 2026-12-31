@@ -10,7 +10,12 @@ export const MAX_SERIES_METADATA_BYTES = 2 * 1024 * 1024;
 const MAX_LISTINGS = 150;
 const FIELDS = 'id,title,alternative_titles,broadcast,start_date,end_date,status,num_episodes';
 const VIDEO_SUFFIX = /\.(?:mkv|mp4|webm|avi|m4v|mov|ts|m2ts)$/i;
-const RELEASE_TAIL = String.raw`(?:\s*v[0-9]+)?(?<tail>(?:\s|\[|\().*|)$`;
+const FINALE_TAG = String.raw`(?:end|fin|final(?:\s+episode)?|finale)`;
+const RELEASE_TAIL = String.raw`(?:\s*v[0-9]+)?(?<tail>(?:\s|\[|\(|${FINALE_TAG}(?=$|\s|\[|\()).*|)$`;
+const STANDALONE_RELEASE_TAG = new RegExp(String.raw`\[\s*(?:[0-9a-f]{8}|v[0-9]+|${FINALE_TAG})\s*\]|\(\s*(?:v[0-9]+|${FINALE_TAG})\s*\)`, 'gi');
+const LEADING_FINALE_TAG = new RegExp(String.raw`^(?:[-–—]\s*)?${FINALE_TAG}(?=$|\s|\[|\()`, 'i');
+const TRAILING_FINALE_TAG = new RegExp(String.raw`(\]|\))\s*(?:[-–—]\s*)?${FINALE_TAG}$`, 'i');
+const TAG_REVISION_SUFFIX = /([\])])\s*v[0-9]+(?=\s*(?:$|\[|\())/gi;
 const TECH_MARKER = /^(?:[0-9]{3,4}[pi]|x26[45]|h\.?26[45]|av1|hevc|web[ .-]?(?:dl|rip)|bluray)\b/i;
 const RANGE = /^\s*(?:[-+–—&~]|to\b)\s*(?:[SE][0-9]|[0-9])/i;
 const SPECIAL = /(?:^|[\s[(])(?:batch|ova|oad|special|ncop|nced|trailer|pv|recap)(?:$|[\s\])])/i;
@@ -80,18 +85,25 @@ export function parseSeriesTitle(title: string): SeriesRelease | null {
   for (const [style, pattern] of EPISODE_PATTERNS) {
     const match = pattern.exec(prefix.body)?.groups;
     if (!match?.episode || !match.stem) continue;
-    const tail = match.tail?.trim() ?? '';
-    if (RANGE.test(tail) || SPECIAL.test(tail) || MULTIPLE_EPISODES.test(tail)
-      || (tail && !/^[[(]/.test(tail) && !TECH_MARKER.test(tail))) return null;
+    const rawTail = match.tail?.trim() ?? '';
+    const tail = rawTail.replace(TAG_REVISION_SUFFIX, '$1').replace(STANDALONE_RELEASE_TAG, '')
+      .trim().replace(LEADING_FINALE_TAG, '').trim().replace(TRAILING_FINALE_TAG, '$1');
+    if (RANGE.test(rawTail) || SPECIAL.test(rawTail) || MULTIPLE_EPISODES.test(rawTail)
+      || RANGE.test(tail) || (tail && !/^[[(]/.test(tail) && !TECH_MARKER.test(tail))) return null;
     const group = normalize(prefix.group), stem = normalize(match.stem), episode = Number(match.episode);
-    const edition = normalize(tail.replace(/\[[0-9a-f]{8}\]/gi, '').replace(/\]\s+\[/g, ']['));
+    const edition = normalize(tail.replace(/\]\s+\[/g, ']['));
     if (group && stem && episode > 0) return { group, stem, season: match.season ? Number(match.season) : null, episode, edition, style };
   }
   return null;
 }
 
+function sameNumbering(a: SeriesRelease, b: SeriesRelease) {
+  // Both explicit season styles identify the same season without an absolute-number guess.
+  return a.season === b.season && (a.season !== null || a.style === b.style);
+}
+
 export function sameSeriesStem(a: SeriesRelease, b: SeriesRelease) {
-  return a.stem === b.stem && a.season === b.season && a.style === b.style;
+  return a.stem === b.stem && sameNumbering(a, b);
 }
 
 export function releaseMatches(a: SeriesRelease, b: SeriesRelease) {
@@ -283,7 +295,7 @@ export function catalogSearchTerms(title: string, season: number | null, firstQu
 }
 
 export function matchesCatalogTitle(file: SeriesRelease, listing: SeriesRelease, catalogTitles: readonly string[]) {
-  if (!catalogTitles.length || file.season !== listing.season || file.style !== listing.style) return false;
+  if (!catalogTitles.length || !sameNumbering(file, listing)) return false;
   const season = listing.season, suffix = seasonTitleSuffix(season);
   const variants = (value: string) => {
     const normalized = normalize(value);

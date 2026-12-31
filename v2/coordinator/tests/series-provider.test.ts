@@ -59,6 +59,43 @@ test('locks the original group, title, series numbering and edition without lock
   assert.equal(parseSeriesTitle('[Group] Example S02 - 08 (720p)')?.season, 2);
 });
 
+test('matches upload revisions and standalone finale markers without dropping edition tags', () => {
+  const tags = '[1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs]';
+  const anchor = parseSeriesTitle(`[Group] Test Anime - S02E11 ${tags}v2 (Weekly)`)!;
+  assert.ok(anchor);
+  for (const tail of [
+    `12 ${tags} (Weekly)`,
+    `12v3 ${tags} (Weekly)`,
+    `12 ${tags} (Weekly) [END]`,
+    `12 (Final Episode) ${tags} (Weekly)`,
+    `12 - END ${tags} (Weekly)`,
+    `12END ${tags} (Weekly)`,
+  ]) {
+    const parsed = parseSeriesTitle(`[Group] Test Anime - S02E${tail}`);
+    assert.ok(parsed, tail);
+    assert.equal(parsed.episode, 12, tail);
+    assert.ok(releaseMatches(anchor, parsed), tail);
+  }
+  for (const changedTag of [
+    tags.replace('1080p', '720p'), tags.replace('HEVC x265 10bit', 'AV1'), tags.replace('Dual-Audio', 'English-Dub'),
+    `${tags} [Final Cut]`,
+  ]) {
+    const parsed = parseSeriesTitle(`[Group] Test Anime - S02E12 ${changedTag} (Weekly) [END]`);
+    assert.ok(parsed);
+    assert.equal(releaseMatches(anchor, parsed), false, changedTag);
+  }
+  const foreignSeason = parseSeriesTitle(`[Group] Test Anime - S03E12 ${tags} (Weekly) [END]`)!;
+  assert.equal(releaseMatches(anchor, foreignSeason), false);
+  const explicitSeason = parseSeriesTitle(`[Group] Test Anime S02 - 12 ${tags} (Weekly) [END]`)!;
+  assert.ok(releaseMatches(anchor, explicitSeason));
+  const absoluteEpisode = parseSeriesTitle(`[Group] Test Anime - 12 ${tags} (Weekly) [END]`)!;
+  assert.equal(releaseMatches(anchor, absoluteEpisode), false);
+  assert.equal(parseSeriesTitle(`[Group] Test Anime - S02E12-13 ${tags} [END]`), null);
+  assert.equal(parseSeriesTitle(`[Group] Test Anime - S02E12END - 13 ${tags}`), null);
+  assert.equal(parseSeriesTitle(`[Group] Test Anime - S02E12 ${tags} [Batch] [END]`), null);
+  assert.equal(parseSeriesTitle(`[Group] Test Anime - S02E12ENDLESS ${tags}`), null);
+});
+
 test('does not guess from batch, recap, fractional or multiple-number release names', () => {
   for (const rejected of ['[Group] Show - 02-03 (1080p)', '[Group] Show - 02.5 (1080p)', '[Group] Show - 02 (Recap)',
     '[Group] Show - 02 (1080p) | Show - 50', '[Group] Show - 02 (1080p) [E03]', 'Show 02 (1080p)']) {
@@ -129,6 +166,21 @@ test('reconstructs the existing WatchPair wire descriptors from raw verified tor
     fileIndex: 0, path: media, label: title, size: 123, duration: null, selected: true });
 });
 
+test('verifies a differently annotated finale filename for the same episode only', () => {
+  const title = '[Group] Test Anime - S02E12 [1080p] [END]';
+  const filename = '[Group] Test Anime - S02E12END.mkv';
+  const { bytes, infoHash } = torrent(filename);
+  const listing = { id, title, infoHash, publishedAt };
+  const verified = verifySeriesMetainfo(bytes, listing);
+  assert.equal(verified.file.path, filename);
+  assert.equal(verified.source.label, title);
+  for (const wrong of [filename.replace('S02', 'S03'), filename.replace('E12', 'E13')]) {
+    const candidate = torrent(wrong);
+    assert.throws(() => verifySeriesMetainfo(candidate.bytes, { ...listing, infoHash: candidate.infoHash }),
+      /verified single-file/, wrong);
+  }
+});
+
 test('accepts abbreviated torrent filenames only with matching catalog aliases and episode identity', () => {
   const listingTitle = '[Judas] Tensei shitara Ken deshita (Reincarnated as a Sword) - S02E08 [1080p]';
   const filename = '[Judas] TenKen - S02E08.mkv';
@@ -166,10 +218,13 @@ test('accepts a catalog-backed whole-word filename prefix for an explicitly numb
   assert.throws(() => verifySeriesMetainfo(bytes, listing), /verified single-file/);
   assert.throws(() => verifySeriesMetainfo(bytes, listing, ['Yasei no Other Series 2nd Season']), /verified single-file/);
   assert.throws(() => verifySeriesMetainfo(bytes, { ...listing, infoHash: '0'.repeat(40) }, catalogTitles), /verified single-file/);
+  const alternateSeasonStyle = torrent('[Judas] Yasei no S02 - 08.mkv');
+  assert.equal(verifySeriesMetainfo(alternateSeasonStyle.bytes,
+    { ...listing, infoHash: alternateSeasonStyle.infoHash }, catalogTitles).file.path, '[Judas] Yasei no S02 - 08.mkv');
 
   for (const badName of [filename.replace('Yasei no', 'Yasei'), filename.replace('Yasei no', 'Yasei n'),
     filename.replace('Yasei no', 'Other Title'), filename.replace('S02E08', 'S03E08'),
-    filename.replace('S02E08', 'S02E09'), '[Judas] Yasei no S02 - 08.mkv',
+    filename.replace('S02E08', 'S02E09'), '[Judas] Yasei no S03 - 08.mkv',
     filename.replace('S02E08', 'E08'), filename.replace('Judas', 'Other Group')]) {
     const candidate = torrent(badName);
     assert.throws(() => verifySeriesMetainfo(candidate.bytes, { ...listing, infoHash: candidate.infoHash }, catalogTitles),

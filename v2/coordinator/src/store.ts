@@ -177,6 +177,14 @@ export class Store {
     return row ? JSON.parse(String(row.data)) as SeriesFollow : null;
   }
 
+  removeFinishedSeries(roomId: string, id: string, revision: number) {
+    const result = this.db.prepare(`
+      DELETE FROM series_follows WHERE room_id=? AND id=? AND revision=? AND status='finished'
+    `).run(roomId, id, revision);
+    if (result.changes !== 1)
+      throw new DomainError('SERIES_CONFLICT', 'The series follow changed. Refresh and try again.', 409);
+  }
+
   dueSeries(now: number, limit = 16): SeriesFollow[] {
     return this.db.prepare(`
       SELECT data FROM series_follows WHERE status='active' AND due_at<=? ORDER BY due_at,id LIMIT ?

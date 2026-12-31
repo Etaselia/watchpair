@@ -720,6 +720,71 @@ test('preview verifies the seed; confirm is scoped and idempotent, and timed cat
   assert.deepEqual(f.changes.filter(change => change.type === 'snapshot').slice(-2).map(change => change.revision), [current.revision - 1, current.revision]);
 });
 
+test('adds consecutive episodes after a revised anchor and tracks the annotated finale', async t => {
+  const f = await fixture(t);
+  f.provider.entry = { ...f.provider.entry, status: 'finished_airing', episodeCount: 13 };
+  const tags = '[1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs]';
+  const anchor = `[Origin] Test Anime - S01E11 ${tags}v2 (Weekly)`;
+  const episode = `[Origin] Test Anime - S01E12 ${tags} (Weekly)`;
+  const finale = `[Origin] Test Anime - S01E13 ${tags} (Weekly) [END]`;
+  const finaleFilename = '[Origin] Test Anime - S01E13END.mkv';
+  f.provider.put(100, anchor, start, 'Original');
+  f.provider.put(101, episode, air, 'Original');
+  f.provider.put(102, finale, air, 'Original', finaleFilename);
+  await f.add();
+  f.now = air;
+
+  await f.series!.runOnce();
+  const completed = f.rules()[0]!;
+  assert.equal(completed.status, 'finished');
+  assert.equal(completed.finalEpisode, 13);
+  assert.equal(completed.nextEpisode, 14);
+  assert.equal(completed.anchorTitle, anchor);
+  assert.equal(completed.alternative, null);
+  assert.equal(f.store.getSeriesEpisode(f.room.roomId, completed.malId, 12)?.listingId, 101);
+  assert.equal(f.store.getSeriesEpisode(f.room.roomId, completed.malId, 13)?.listingId, 102);
+  const room = f.engine.snapshot(f.room.roomId);
+  assert.deepEqual(room.entries.map(entry => entry.path), [`${anchor}.mkv`, `${episode}.mkv`, finaleFilename]);
+  assert.deepEqual(room.sources.map(source => source.label), [anchor, episode, finale]);
+});
+
+test('does not automatically pick between distinct releases that differ only by a normalized revision', async t => {
+  const f = await fixture(t);
+  await f.add();
+  f.provider.put(101, '[Origin] Test Anime - 08 (1080p)', air, 'Original');
+  f.provider.put(102, '[Origin] Test Anime - 08 (1080p)v2 [END]', air, 'Original');
+  f.now = air;
+
+  await f.series!.runOnce();
+  const review = f.rules()[0]!;
+  assert.equal(review.nextEpisode, 8);
+  assert.match(review.error ?? '', /several|multiple|ambiguous/i);
+  assert.equal(f.store.getSeriesEpisode(f.room.roomId, review.malId, 8), null);
+  assert.equal(f.engine.snapshot(f.room.roomId).entries.length, 1);
+});
+
+test('an edition change by the original group can be approved for just that episode', async t => {
+  const f = await fixture(t);
+  const item = await f.add();
+  const changedEdition = '[Origin] Test Anime - 08 (720p) [END]';
+  f.provider.put(101, changedEdition, air, 'Original');
+  f.now = air;
+
+  await f.series!.runOnce();
+  const review = f.rules()[0]!;
+  assert.equal(review.nextEpisode, 8);
+  assert.match(review.error ?? '', /different edition/i);
+  assert.equal(review.alternative?.title, changedEdition);
+  assert.equal(f.engine.snapshot(f.room.roomId).entries.length, 1);
+  const payload = { action: 'approve-alternate', revision: review.revision, alternativeId: review.alternative!.id };
+  assert.equal((await f.action(item.id, payload, f.guest.token)).statusCode, 403);
+  const approved = await f.action(item.id, payload);
+  assert.equal(approved.statusCode, 200, approved.body);
+  assert.equal(approved.json().item.anchorTitle, seedTitle);
+  assert.equal(approved.json().item.nextEpisode, 9);
+  assert.equal(f.store.getSeriesEpisode(f.room.roomId, review.malId, 8)?.listingId, 101);
+});
+
 test('only the host can approve an alternate, which leaves the original source rule pinned', async t => {
   const f = await fixture(t);
   const item = await f.add();
@@ -844,6 +909,56 @@ test('an existing disabled entry is recorded without reenabling it, and a skippe
   assert.equal(f.rules().find(rule => rule.id === replay.id)!.status, 'finished');
   assert.deepEqual(queue().entries.map(entry => entry.id), [queue().entries[0]!.id, disabled.id]);
   assert.equal(f.provider.metadataCalls.includes(102), false);
+});
+
+test('a member can remove a completed follow without losing room entries or the episode ledger', async t => {
+  const f = await fixture(t);
+  f.provider.entry = { ...f.provider.entry, status: 'finished_airing', episodeCount: 2, startDate: '2026-11-13' };
+  const follow = await f.add({ catalogEpisode: 1 });
+  const queue = () => f.engine.snapshot(f.room.roomId);
+  const first = queue().entries[0]!;
+  const active = f.rules()[0]!;
+  assert.equal(active.catalogFinished, true);
+  assert.equal(active.canRemove, false);
+  assert.deepEqual(active.episodes, [{ episode: 7, entryId: first.id }]);
+  const remove = (revision: number) => f.action(follow.id, { action: 'remove-completed', revision }, f.guest.token);
+  const blocked = await remove(follow.revision);
+  assert.equal(blocked.statusCode, 409);
+  assert.equal(blocked.json().error.code, 'SERIES_INACTIVE');
+
+  f.engine.command(f.room.roomId, f.room.memberId, { operationId: randomUUID(), queueRevision: queue().queueRevision,
+    command: { type: 'history.mark', ids: [first.id], watched: true } });
+  f.provider.put(101, '[Origin] Test Anime - 08 (1080p)', air, 'Original');
+  f.now = air;
+  await f.series!.runOnce();
+  const completed = f.rules()[0]!;
+  const before = queue();
+  assert.equal(completed.canRemove, true);
+  assert.deepEqual(completed.episodes, before.entries.map((entry, index) => ({ episode: index + 7, entryId: entry.id })));
+  assert.equal(before.history.length, 1);
+  assert.equal(before.entries[1]!.watchedAt, null);
+  const stale = await remove(follow.revision);
+  assert.equal(stale.statusCode, 409);
+  assert.equal(stale.json().error.code, 'SERIES_CONFLICT');
+
+  const changed: string[] = [];
+  f.engine.on('seriesChanged', roomId => changed.push(roomId));
+  const removed = await remove(completed.revision);
+  assert.equal(removed.statusCode, 200, removed.body);
+  assert.equal(removed.json().removedId, follow.id);
+  assert.deepEqual(changed, [f.room.roomId]);
+  assert.deepEqual(f.rules(), []);
+  assert.deepEqual(queue(), before);
+  assert.equal(f.store.getSeriesEpisode(f.room.roomId, follow.malId, 2)?.entryId, before.entries[1]!.id);
+  assert.equal((await remove(completed.revision)).statusCode, 404);
+
+  const replacement = await f.add({ catalogEpisode: 1 });
+  assert.notEqual(replacement.id, follow.id);
+  const calls = [...f.provider.metadataCalls];
+  await f.series!.runOnce();
+  assert.equal(f.rules()[0]!.status, 'finished');
+  assert.deepEqual(f.provider.metadataCalls, calls);
+  assert.deepEqual(queue(), before);
 });
 
 test('a member can follow a watched Nyaa episode using its original listing and start with the next release', async t => {
@@ -1011,6 +1126,39 @@ test('a manifest conflict backs off the oldest due rule so another series can ru
   assert.equal(f.provider.metadataCalls.filter(id => id === 101).length, 1);
 });
 
+test('shows the changed broadcast time for the same episode and clears it after advancing', async t => {
+  const f = await fixture(t);
+  f.now = air - 24 * 60 * 60_000;
+  const original = await f.add();
+  assert.equal(original.expectedAirAt, air);
+  assert.equal(original.previousExpectedAirAt, null);
+  const moved = air + 30 * 60_000;
+  f.provider.entry = { ...f.provider.entry, broadcastTimeJapan: '23:30' };
+  f.now = f.store.getSeries(f.room.roomId, original.id)!.nextCatalogAt!;
+  await f.series!.runOnce();
+  const updated = f.rules()[0]!;
+  assert.equal(updated.nextEpisode, 8);
+  assert.equal(updated.expectedAirAt, moved);
+  assert.equal(updated.previousExpectedAirAt, air);
+  assert.equal(updated.airtimeManual, false);
+  assert.equal(updated.nextCheckAt, moved);
+
+  const confirmed = moved + 60 * 60_000;
+  const response = await f.action(original.id, { action: 'set-airtime', revision: updated.revision, expectedAirAt: confirmed }, f.guest.token);
+  assert.equal(response.statusCode, 200, response.body);
+  const override = f.rules()[0]!;
+  assert.equal(override.expectedAirAt, confirmed);
+  assert.equal(override.previousExpectedAirAt, moved);
+  assert.equal(override.airtimeManual, true);
+  f.provider.put(101, '[Origin] Test Anime - 08 (1080p)', confirmed, 'Original');
+  f.now = confirmed;
+  await f.series!.runOnce();
+  const advanced = f.rules()[0]!;
+  assert.equal(advanced.nextEpisode, 9);
+  assert.equal(advanced.previousExpectedAirAt, null);
+  assert.equal(advanced.airtimeManual, false);
+});
+
 test('a later MAL broadcast slot schedules an initially unscheduled follow using its saved Nyaa anchor', async t => {
   const f = await fixture(t);
   const catalogWithSlot = f.provider.entry;
@@ -1173,8 +1321,10 @@ test('a part with continuous release numbering tracks MAL episodes and waits thr
   await f.series!.runOnce();
   const review = f.rules()[0]!;
   assert.equal(review.nextEpisode, 8);
-  assert.match(review.error ?? '', /changed edition/i);
-  assert.deepEqual(f.provider.metadataCalls, [100]);
+  assert.match(review.error ?? '', /different edition/i);
+  assert.equal(review.alternative?.title, '[Origin] Test Anime - 08 (720p)');
+  assert.equal(f.engine.snapshot(f.room.roomId).entries.length, 1);
+  assert.deepEqual(f.provider.metadataCalls, [100, 101]);
 
   f.provider.put(102, '[Origin] Test Anime - 08 (1080p)', air, 'Original');
   f.provider.put(103, '[Origin] Test Anime - 09 (1080p)', air, 'Original');
@@ -1186,5 +1336,5 @@ test('a part with continuous release numbering tracks MAL episodes and waits thr
   assert.equal(completed.finalEpisode, 8);
   assert.equal(f.store.getSeriesEpisode(f.room.roomId, f.provider.entry.id, 2)?.listingId, 102);
   assert.equal(f.store.getSeriesEpisode(f.room.roomId, f.provider.entry.id, 3), null);
-  assert.deepEqual(f.provider.metadataCalls, [100, 102]);
+  assert.deepEqual(f.provider.metadataCalls, [100, 101, 102]);
 });

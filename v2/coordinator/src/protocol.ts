@@ -66,6 +66,7 @@ export const statusSchema = z.object({
   type: z.literal('status'), generation: z.number().int().min(0),
   entryId: id.nullable(), ready: z.boolean(), reason: z.string().max(300),
   position: seconds, duration: seconds.nullable(), identity: z.string().max(200),
+  reportedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   audio: z.array(trackKey).max(LIMITS.tracks), subtitles: z.array(trackKey).max(LIMITS.tracks),
   tracksKnown: z.boolean().optional(),
 }).strict();
@@ -92,7 +93,8 @@ export type Playback = {
   // A carried embedded key is provisional until the new episode's track inventories arrive.
   subtitleTransition?: boolean;
 };
-export type Live = { connectionId: string; lastSeen: number; status: Status | null; statusAt: number; coveragePosition: number | null; coverageAt: number };
+export type Live = { connectionId: string; lastSeen: number; status: Status | null; statusAt: number;
+  coveragePosition: number | null; coverageAt: number; interruptedAt?: number };
 export type Member = {
   id: string; name: string; tokenHash: string; publicKey: string | null; joinedAt: number;
   joinHash: string;

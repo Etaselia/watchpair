@@ -163,14 +163,59 @@ test('a delayed EOF or pause cannot move the shared timeline beyond the media du
   const saved=JSON.parse(String(f.store.db.prepare('SELECT data FROM runtime WHERE room_id=?').get(f.host.roomId)!.data));assert.equal(saved.playback.position,100);
 });
 
-test('readiness compares each sample with its own timeline time and expires silent status',t=>{
-  const f=fixture();t.after(()=>f.store.close());f.start();
-  f.command({type:'playback.rate',rate:3});f.status();
-  f.command({type:'watch.join'},f.guest.memberId);f.status(f.guest,f.guestConnection);
-  f.advance(500);f.status();f.status(f.guest,f.guestConnection);
-  for(let i=0;i<20;i++) { f.advance(200);f.status();f.engine.tick();f.status(f.guest,f.guestConnection);assert.equal(f.room().playback.paused,false); }
-  // Heartbeats alone cannot keep an old readiness sample usable indefinitely.
-  f.advance(1500);f.engine.ping(f.host.roomId,f.host.memberId,f.hostConnection);f.engine.ping(f.host.roomId,f.guest.memberId,f.guestConnection);f.engine.tick();assert.equal(f.room().playback.paused,true);
+test('heartbeat jitter keeps running playback stable and pings cannot extend stale readiness indefinitely', t => {
+  const f = fixture(); t.after(() => f.store.close()); f.start();
+  f.command({ type: 'playback.rate', rate: 3 }); f.status();
+  f.command({ type: 'watch.join' }, f.guest.memberId); f.status(f.guest, f.guestConnection);
+  f.advance(500); f.status(); f.status(f.guest, f.guestConnection);
+  const generation = f.room().playback.generation;
+  for (let i = 0; i < 20; ++i) {
+    f.advance(200); f.status(); f.engine.tick(); f.status(f.guest, f.guestConnection);
+    assert.equal(f.room().playback.paused, false);
+  }
+  const ping = () => {
+    f.engine.ping(f.host.roomId, f.host.memberId, f.hostConnection);
+    f.engine.ping(f.host.roomId, f.guest.memberId, f.guestConnection);
+  };
+  f.advance(4000); ping(); f.engine.tick();
+  assert.equal(f.room().playback.paused, false);
+  assert.equal(f.room().playback.generation, generation);
+  f.advance(1001); ping(); f.engine.tick();
+  assert.equal(f.room().playback.paused, true);
+  assert.ok(f.room().playback.generation > generation);
+});
+
+test('reported sample time masks delivery jitter while genuine buffering still pauses immediately', t => {
+  const f = fixture(); t.after(() => f.store.close()); f.start();
+  f.command({ type: 'playback.rate', rate: 3 }); f.status();
+  f.command({ type: 'watch.join' }, f.guest.memberId); f.status(f.guest, f.guestConnection);
+  const generation = f.room().playback.generation;
+  f.advance(650); f.status();
+  const reportedAt = f.now();
+  const position = timelinePosition(f.room().playback, reportedAt);
+  f.advance(1900);
+  f.status(f.guest, f.guestConnection, { reportedAt, position });
+  f.engine.tick();
+  assert.equal(f.room().playback.paused, false);
+  assert.equal(f.room().playback.generation, generation);
+
+  f.status(f.guest, f.guestConnection, { reportedAt: f.now(), ready: false, reason: 'Buffering local copy' });
+  assert.equal(f.room().playback.paused, true);
+  assert.match(f.room().playback.reason, /Buffering local copy/);
+  assert.ok(f.room().playback.generation > generation);
+});
+
+test('a seek still requires fresh readiness and matching media from every watcher', t => {
+  const f = fixture(); t.after(() => f.store.close()); f.start();
+  f.command({ type: 'watch.join' }, f.guest.memberId); f.status(f.guest, f.guestConnection);
+  f.command({ type: 'playback.seek', position: 30 }); f.status();
+  f.advance(1251); f.status(f.guest, f.guestConnection);
+  assert.equal(f.room().playback.paused, true);
+  f.status(f.host, f.hostConnection, { identity: 'wrong-media' });
+  assert.equal(f.room().playback.paused, true);
+  f.status();
+  assert.equal(f.room().playback.paused, false);
+  assert.equal(f.room().playback.position, 30);
 });
 
 test('exact-copy fingerprints cannot be overwritten; history search treats wildcard characters literally', t => {
@@ -245,9 +290,46 @@ test('disconnect pauses immediately, a superseded socket cannot disconnect the r
   f.command({ type: 'watch.exclude', memberId: f.guest.memberId }); f.status(); assert.equal(f.room().playback.paused, false);
 });
 
+test('brief interruption can resume the same generation until transport grace expires', t => {
+  const f = fixture(); t.after(() => f.store.close()); f.start();
+  f.command({ type: 'watch.join' }, f.guest.memberId); f.status(f.guest, f.guestConnection);
+  f.advance(1000); f.status(); f.status(f.guest, f.guestConnection);
+  const generation = f.room().playback.generation;
+  const { roomId } = f.host, { memberId } = f.guest;
+  f.engine.interrupt(roomId, memberId, f.guestConnection);
+  f.advance(1500); f.status(); f.engine.tick();
+  assert.equal(f.room().playback.paused, false);
+  const replacement = f.engine.connect(roomId, memberId, f.guestConnection);
+  assert.notEqual(replacement, f.guestConnection);
+  f.engine.disconnect(roomId, memberId, f.guestConnection);
+  f.status(f.guest, replacement);
+  assert.equal(f.room().playback.paused, false);
+  assert.equal(f.room().playback.generation, generation);
+
+  f.engine.interrupt(roomId, memberId, replacement);
+  f.advance(3001); f.status(); f.engine.tick();
+  assert.equal(f.room().playback.paused, true);
+  assert.ok(f.room().playback.generation > generation);
+  const late = f.engine.connect(roomId, memberId, replacement);
+  assert.equal(f.room().playback.paused, true);
+  f.status(); f.status(f.guest, late);
+  assert.equal(f.room().playback.paused, false);
+});
+
+test('the interruption window cannot extend the running playback heartbeat deadline', t => {
+  const f = fixture(); t.after(() => f.store.close()); f.start();
+  f.command({ type: 'watch.join' }, f.guest.memberId); f.status(f.guest, f.guestConnection);
+  f.advance(4000); f.status();
+  f.engine.interrupt(f.host.roomId, f.guest.memberId, f.guestConnection);
+  f.engine.tick();
+  assert.equal(f.room().playback.paused, false);
+  f.advance(1001); f.status(); f.engine.tick();
+  assert.equal(f.room().playback.paused, true);
+});
+
 test('silent loss detection and host succession preserve pause authority', t => {
   const f = fixture(); t.after(() => f.store.close()); f.start();
-  f.command({ type: 'room.successor', memberId: f.guest.memberId }); f.advance(3001);
+  f.command({ type: 'room.successor', memberId: f.guest.memberId }); f.advance(5001);
   f.engine.ping(f.host.roomId, f.guest.memberId, f.guestConnection); f.engine.tick();
   assert.equal(f.room().playback.paused, true);
   assert.throws(() => f.command({ type: 'playback.play' }, f.guest.memberId), code('HOST_OFFLINE'));
@@ -361,7 +443,7 @@ test('external subtitles and their delays never carry to another entry or beyond
 });
 
 test('loss detection checkpoints the paused generation rather than an obsolete playing snapshot', t => {
-  const f = fixture(); t.after(() => f.store.close()); f.start(); f.advance(4000); f.engine.tick();
+  const f = fixture(); t.after(() => f.store.close()); f.start(); f.advance(5001); f.engine.tick();
   const stored = JSON.parse(String(f.store.db.prepare('SELECT data FROM runtime WHERE room_id=?').get(f.host.roomId)!.data));
   assert.equal(stored.playback.paused, true); assert.equal(stored.playback.generation, f.room().playback.generation);
   assert.equal(stored.playback.position, f.room().playback.position);
