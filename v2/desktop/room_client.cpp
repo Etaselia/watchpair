@@ -647,6 +647,7 @@ void RoomClient::begin(const QString &key) {
   const bool resuming = canContinuePlayback(key);
   c.online = false;
   c.fresh = false;
+  c.socketSnapshotReceived = false;
   if (!resuming) {
     c.bestRtt = 1e20;
     c.clockSamples.clear();
@@ -810,8 +811,11 @@ void RoomClient::message(const QString &key, quint64 epoch, const QString &text)
       }
       apply(key, data, true);
       c.lastContact = now();
-      const auto resumeId = event.value(QStringLiteral("playbackConnectionId")).toString();
-      c.playbackConnectionId = roomId(resumeId) ? resumeId : QString{};
+      if (!c.socketSnapshotReceived) {
+        const auto resumeId = event.value(QStringLiteral("playbackConnectionId")).toString();
+        c.playbackConnectionId = roomId(resumeId) ? resumeId : QString{};
+        c.socketSnapshotReceived = true;
+      }
       c.playbackContinuationUntil = 0;
       c.online = true;
       c.fresh = true;

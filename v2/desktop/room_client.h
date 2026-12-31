@@ -94,6 +94,7 @@ private:
     double offset = 0, bestRtt = 1e20;
     QList<QPair<double, double>> clockSamples;
     bool online = false, fresh = false, terminal = false, requesting = false, refreshing = false;
+    bool socketSnapshotReceived = false;
     bool seriesAvailable = false, seriesEntryAvailable = false, seriesPendingAvailable = false,
          seriesProbePending = false, seriesInteractive = false, seriesSeasonFromWatched = false;
     bool seriesPreferenceSupported = false, seriesAdvertised = false;
