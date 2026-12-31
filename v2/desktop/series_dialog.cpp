@@ -548,6 +548,7 @@ SeriesManagerDialog::SeriesManagerDialog(RoomClient &rooms, QString room, QWidge
   auto *releaseHeader = new QHBoxLayout;
   episodeTitle_ = plainLabel({}, "SectionTitle");
   releaseStatus_ = plainLabel();
+  releaseStatus_->setWordWrap(false);
   releaseStatus_->setObjectName(QStringLiteral("SeriesReleaseStatus"));
   releaseHeader->addWidget(episodeTitle_, 1);
   releaseHeader->addWidget(releaseStatus_, 0, Qt::AlignVCenter);
@@ -608,6 +609,7 @@ SeriesManagerDialog::SeriesManagerDialog(RoomClient &rooms, QString room, QWidge
   split->addWidget(card);
   split->setStretchFactor(0, 1);
   split->setStretchFactor(1, 1);
+  split->setSizes({410, 540});
   layout->addWidget(split, 1);
   auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
   layout->addWidget(buttons);
@@ -832,7 +834,11 @@ void SeriesManagerDialog::updateActions() {
   const int finale = item.value(QStringLiteral("finalEpisode")).toInt();
   episodeTitle_->setText(completed ? (finale > 0 ? tr("Finale · Episode %1").arg(finale) : tr("Finale"))
                         : stopped || episode <= 0 ? tr("Release status") : tr("Episode %1").arg(episode));
-  releaseStatus_->setText(statusLabel(item));
+  const auto pending = item.value(QStringLiteral("pending")).toString();
+  releaseStatus_->setText(awaiting ? tr("Host review")
+                          : active && settingUp ? tr("Verifying follow")
+                          : active && pending == QStringLiteral("episode") ? tr("Verifying release")
+                                                                         : statusLabel(item));
   setSeriesTone(releaseStatus_, completed ? "good" : (review || awaiting || needsAttention(item)) ? "review" : "neutral");
 
   QStringList details;
@@ -858,7 +864,7 @@ void SeriesManagerDialog::updateActions() {
     details.append(tr("Next verification attempt: %1")
                        .arg(localTime(item.value(QStringLiteral("nextCheckAt")), tr("Pending"))));
   else if (!settingUp && (active || paused))
-    details.append(tr("Last check: %1 · Next check: %2")
+    details.append(tr("Last check: %1\nNext check: %2")
                        .arg(localTime(item.value(QStringLiteral("lastCheckedAt")), tr("Pending")),
                             localTime(item.value(QStringLiteral("nextCheckAt")), tr("Not scheduled"))));
   if (completed) {
