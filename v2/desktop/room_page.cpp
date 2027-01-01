@@ -229,7 +229,12 @@ RoomPage::RoomPage(AppServices &app, QWidget *parent)
     sourceMenu->clear();
     if (room_.isEmpty())
       return;
-    for (auto value : app_.rooms.room(room_).value(QStringLiteral("sources")).toArray()) {
+    const auto snapshot = app_.rooms.room(room_);
+    const auto catalog = snapshot.value(QStringLiteral("sources")).toArray();
+    const int limit = snapshot.value(QStringLiteral("sourceLimit")).toInt();
+    if (limit > 0)
+      sourceMenu->addSection(tr("%1 of %2 sources used").arg(catalog.size()).arg(limit));
+    for (auto value : catalog) {
       const auto source = value.toObject();
       auto *action = sourceMenu->addAction(
           source.value(QStringLiteral("label")).toString().replace(QLatin1Char('&'), QStringLiteral("&&")));
@@ -237,7 +242,7 @@ RoomPage::RoomPage(AppServices &app, QWidget *parent)
         emit sourceFilesRequested(room_, id);
       });
     }
-    if (sourceMenu->isEmpty())
+    if (catalog.isEmpty())
       sourceMenu->addAction(tr("No sources yet"))->setEnabled(false);
   });
   header->addWidget(sources);

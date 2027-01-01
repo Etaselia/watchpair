@@ -70,6 +70,40 @@ void chooseOption(QComboBox *box, int index) {
 class UiFlowTests final : public QObject {
   Q_OBJECT
 private slots:
+  void hostCanDisableWatchedCleanup() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    wp::test::Coordinator server;
+    server.start(tmp.filePath(QStringLiteral("server.sqlite")), true);
+    wp::AppServices services(tmp.filePath(QStringLiteral("profile")), nullptr, true, false);
+    QSignalSpy entered(&services.rooms, &wp::RoomClient::entered);
+    services.rooms.create(server.url(), QStringLiteral("Retention room"), QStringLiteral("Host"));
+    QTRY_COMPARE_WITH_TIMEOUT(entered.size(), 1, 5000);
+    const auto room = entered.first()[1].toString();
+    QTRY_VERIFY_WITH_TIMEOUT(services.rooms.connected(room), 5000);
+    wp::ui::MainWindow window(services);
+    window.show();
+    window.showRoom(room);
+    QTRY_VERIFY_WITH_TIMEOUT(button(window, QStringLiteral("Room")), 5000);
+    button(window, QStringLiteral("Room"))->click();
+    auto *keep = window.findChild<QComboBox *>(QStringLiteral("RoomWatchedRetention"));
+    QVERIFY(keep && keep->isEnabled());
+    QCOMPARE(keep->currentData().toInt(), 7);
+    QCOMPARE(keep->count(), 7);
+    auto *dialog = keep->window();
+    QTRY_VERIFY_WITH_TIMEOUT(dialog->isVisible(), 1000);
+    bool usage = false;
+    for (auto *label : dialog->findChildren<QLabel *>())
+      usage |= label->text() == QStringLiteral("0 of 1024 used");
+    QVERIFY(usage);
+    screenshot(*dialog, QStringLiteral("room-retention"));
+    keep->setCurrentIndex(keep->findData(0));
+    auto *apply = button(*dialog, QStringLiteral("Apply"));
+    QVERIFY(apply);
+    apply->click();
+    QTRY_COMPARE_WITH_TIMEOUT(services.rooms.room(room).value(QStringLiteral("retentionDays")).toInt(-1), 0, 5000);
+  }
+
   void followsTheSeasonFromWatchedAndRestartsAStoppedRule() {
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());

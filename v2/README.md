@@ -4,6 +4,14 @@ WatchPair is a native Windows/Linux watch room and media transfer application. E
 
 The [integrated specification](../docs/watchpair-v2-plan.md) defines launch scope. [IMPLEMENTATION.md](IMPLEMENTATION.md) records stage reviews, test evidence and remaining platform gates. v2 has its own profile, database and protocol. It does not import v1 room links, history or transfer state; existing media can be scanned or re-added.
 
+## Watched episode cleanup
+
+Open **Room → Keep watched episodes** to see how long episodes stay in the shared queue. The host can choose 1, 3, 7, 14, 30 or 90 days, or **Forever (cleanup off)**, then select **Apply**. The default is seven days from when an episode is marked watched. Existing rooms get seven days from the coordinator upgrade before the first automatic expiration. Changing the setting explicitly applies it to existing watched episodes too.
+
+Cleanup runs once a minute, even while everyone is offline. It skips the current episode, including while paused. Marking an episode unwatched or queuing it for rewatch cancels its expiration. **Watched** still shows the history. You may need to add the source again to rewatch an expired episode. Cleanup does not delete downloaded files. The separate **Clear Watched** action deletes shared history.
+
+**Room** and **Sources** show how many of the 1,024 source slots are in use. A season pack can use one slot. Empty sources are reclaimed even when timed cleanup is off. Unselected episodes still belong to their pack, and shares containing subtitles are kept because they can serve other episodes. The 10,000-entry and 8 MiB manifest limits still apply.
+
 ## Run a packaged desktop
 
 Get the current stable package from [GitHub Releases](https://github.com/Etaselia/watchpair/releases/latest). Extract the complete platform archive. On Windows, open `watchpair.exe`. On Linux, run `./AppRun` from the extracted bundle. The release targets Windows 10/11 x64 and Ubuntu 24.04+ x64.

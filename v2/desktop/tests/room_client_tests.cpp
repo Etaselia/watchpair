@@ -275,6 +275,11 @@ private slots:
     host.history(hostKey, {}, QStringLiteral("episode 2"));
     QTRY_COMPARE_WITH_TIMEOUT(history.size(), 1, 5000);
     QCOMPARE(history.first()[1].toJsonArray().size(), 1);
+    QCOMPARE(host.room(hostKey).value(QStringLiteral("sourceLimit")).toInt(), 1024);
+    QCOMPARE(guest.room(guestKey).value(QStringLiteral("retentionDays")).toInt(), 7);
+    host.command(hostKey, {{QStringLiteral("type"), QStringLiteral("room.retention")},
+                           {QStringLiteral("days"), 0}});
+    QTRY_COMPARE_WITH_TIMEOUT(guest.room(guestKey).value(QStringLiteral("retentionDays")).toInt(-1), 0, 5000);
     guest.command(guestKey, {{QStringLiteral("type"), QStringLiteral("queue.clear")},
                              {QStringLiteral("scope"), QStringLiteral("watched")}});
     QTRY_VERIFY_WITH_TIMEOUT(host.room(hostKey).value(QStringLiteral("history")).toArray().isEmpty(), 5000);

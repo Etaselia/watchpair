@@ -7,7 +7,7 @@ import type { SeriesEpisode, SeriesFollow, SeriesSave } from './series-state.js'
 
 export type Operation = { memberId: string; id: string; hash: string; revision: number; secret?: string };
 export type Save = { metadata?: boolean; queue?: boolean; entries?: Entry[]; history?: History[]; clearHistory?: boolean; operation?: Operation; creationHash?: string; series?: SeriesSave };
-type Metadata = Pick<Room, 'id' | 'name' | 'hostId' | 'successorId' | 'inviteHash' | 'recoveryHash' | 'createdAt' | 'sources' | 'members' | 'recoveryRetry'>;
+type Metadata = Pick<Room, 'id' | 'name' | 'hostId' | 'successorId' | 'inviteHash' | 'recoveryHash' | 'createdAt' | 'sources' | 'retentionDays' | 'retentionStart' | 'members' | 'recoveryRetry'>;
 type Runtime = Pick<Room, 'revision' | 'queueRevision' | 'historyGeneration' | 'playback' | 'reporterId'>;
 const SERIES_METADATA_RETENTION = 14 * 24 * 60 * 60_000;
 const SERIES_METADATA_MAX_ENTRIES = 64;
@@ -128,6 +128,7 @@ export class Store {
           id: room.id, name: room.name, hostId: room.hostId, successorId: room.successorId,
           inviteHash: room.inviteHash, recoveryHash: room.recoveryHash, createdAt: room.createdAt,
           recoveryRetry: room.recoveryRetry,
+          retentionDays: room.retentionDays, retentionStart: room.retentionStart,
           sources: room.sources, members: room.members.map(m => ({ ...m, live: null, watch: 'idle' })),
         };
         this.db.prepare('INSERT INTO rooms(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data')
