@@ -1,7 +1,9 @@
 import { z } from 'zod';
 
 export const PROTOCOL = 2;
-export const LIMITS = { entries: 10_000, members: 64, watchers: 8, tracks: 128, sources: 128 } as const;
+export const LIMITS = { entries: 10_000, members: 64, watchers: 8, tracks: 128, sources: 1_024 } as const;
+export const DEFAULT_RETENTION_DAYS = 7;
+export const RETENTION_DAYS = [0, 1, 3, 7, 14, 30, 90] as const;
 const id = z.string().min(1).max(160).regex(/^[A-Za-z0-9:_-]+$/);
 const label = z.string().trim().min(1).max(300).refine(v => !/[\x00-\x1f\x7f]/.test(v));
 const seconds = z.number().finite().min(0).max(7 * 24 * 3600);
@@ -24,6 +26,7 @@ export const fileSchema = z.object({
 }).strict();
 const trackKey = z.string().min(1).max(200);
 const commands = [
+  z.object({ type: z.literal('room.retention'), days: z.literal(RETENTION_DAYS) }).strict(),
   z.object({ type: z.literal('room.rename'), name: label }),
   z.object({ type: z.literal('member.rename'), name: label }),
   z.object({ type: z.literal('member.key'), publicKey: z.string().regex(/^[A-Za-z0-9+/]{43}=$/) }),
@@ -104,6 +107,7 @@ export type Member = {
 export type Room = {
   id: string; name: string; hostId: string; successorId: string | null;
   inviteHash: string; recoveryHash: string; createdAt: number;
+  retentionDays: typeof RETENTION_DAYS[number]; retentionStart: number;
   revision: number; queueRevision: number; historyGeneration: number; sources: Source[]; entries: Entry[];
   playback: Playback; members: Member[]; reporterId: string | null;
   recoveryRetry: { oldHash: string; retryHash: string } | null;

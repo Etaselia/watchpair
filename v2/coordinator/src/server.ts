@@ -16,7 +16,7 @@ import { SpanKind, type SpanContext } from '@opentelemetry/api';
 import { currentTrace, extractTrace, inSpan, traceEvent, traceHeader } from './tracing.js';
 
 const name = z.string().trim().min(1).max(100).refine(v => !/[\x00-\x1f\x7f]/.test(v));
-export const VERSION = '2.0.7';
+export const VERSION = '2.0.8';
 const MAX_COMMAND_BYTES = 12 * 1024 * 1024;
 const capability = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const createBody = z.object({ name, memberName: name, retryKey: capability }).strict();

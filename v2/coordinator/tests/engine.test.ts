@@ -535,3 +535,108 @@ test('SQL failure does not acknowledge or apply a queue mutation; large packs re
   assert.throws(() => f.command({ type: 'queue.remove', ids: [f.room().entries[0]!.id] }), /disk full/);
   f.store.save = save; assert.equal(JSON.stringify(f.engine.snapshot(f.host.roomId)), before);
 });
+
+const day = 86_400_000;
+
+test('room retention is host-only, persists and preserves history, disabled entries and current playback', t => {
+  const f = fixture(); t.after(() => f.store.close()); f.add();
+  const [first, second, third] = f.room().entries.map(e => e.id) as [string, string, string];
+  assert.equal(f.engine.snapshot(f.host.roomId).retentionDays, 7);
+  assert.throws(() => f.command({ type: 'room.retention', days: 0 }, f.guest.memberId), code('HOST_REQUIRED'));
+  assert.throws(() => f.command({ type: 'room.retention', days: -1 } as unknown as Command), /Invalid/);
+  f.command({ type: 'playback.choose', entryId: first });
+  f.command({ type: 'queue.remove', ids: [third] });
+  f.command({ type: 'history.mark', ids: [first, second], watched: true });
+  f.command({ type: 'room.retention', days: 0 });
+  assert.equal(f.store.load()[0]!.retentionDays, 0);
+  f.advance(100 * day); f.engine.tick();
+  assert.equal(f.room().entries.length, 3);
+  f.command({ type: 'room.retention', days: 14 });
+  const revision = f.room().queueRevision;
+  f.advance(60_000); f.engine.tick();
+  assert.equal(f.room().queueRevision, revision + 1);
+  assert.deepEqual(f.room().entries.map(e => e.id), [first, third]);
+  assert.equal(f.room().playback.entryId, first);
+  assert.equal(f.room().sources.length, 1);
+  assert.equal(f.room().entries[1]!.enabled, false);
+  assert.equal(f.store.history(f.host.roomId).length, 2);
+  assert.equal(f.store.load()[0]!.entries.length, 2);
+  f.command({ type: 'history.rewatch', entryId: first });
+  f.advance(day); f.engine.tick();
+  assert.equal(f.room().entries.length, 2);
+});
+
+test('default cleanup frees a finished pack only after seven days and commits atomically', t => {
+  const f = fixture(); t.after(() => f.store.close()); f.add();
+  f.command({ type: 'history.mark', ids: f.room().entries.map(e => e.id), watched: true });
+  f.advance(7 * day - 60_000); f.engine.tick();
+  assert.equal(f.room().entries.length, 3);
+  const before = f.room(), save = f.store.save.bind(f.store);
+  f.advance(60_000);
+  f.store.save = () => { throw new Error('disk full'); };
+  assert.throws(() => f.engine.tick(), /disk full/);
+  assert.equal(f.room(), before);
+  assert.equal(f.store.load()[0]!.entries.length, 3);
+  f.store.save = save;
+  f.advance(60_000); f.engine.tick();
+  assert.equal(f.room().entries.length, 0);
+  assert.equal(f.room().sources.length, 0);
+  assert.equal(f.store.load()[0]!.sources.length, 0);
+  assert.equal(f.store.history(f.host.roomId).length, 3);
+  assert.equal(f.room().historyGeneration, 0);
+});
+
+test('upgraded rooms drop empty sources but keep standalone subtitles and a restart-safe grace period', t => {
+  const f = fixture(); t.after(() => f.store.close()); f.add();
+  f.command({ type: 'history.mark', ids: f.room().entries.map(e => e.id), watched: true });
+  const room = f.room();
+  room.sources.push({ ...room.sources[0]!, id: 'empty' }, { ...room.sources[0]!, id: 'sub', kind: 'share',
+    assets: [{ kind: 'subtitle', path: 'a.srt', size: 20, fileIndex: 0, sha256: 'a'.repeat(64), merkleRoot: 'b'.repeat(64) }] });
+  f.store.save(room, f.now(), { metadata: true });
+  f.store.db.exec("UPDATE rooms SET data=json_remove(data,'$.retentionDays','$.retentionStart')");
+  f.advance(30 * day);
+  const upgraded = new Engine(f.store, f.now);
+  upgraded.tick();
+  assert.deepEqual(upgraded.room(room.id).sources.map(s => s.id), ['pack', 'sub']);
+  f.advance(6 * day);
+  const restarted = new Engine(f.store, f.now);
+  restarted.tick();
+  assert.equal(restarted.room(room.id).entries.length, 3);
+  f.advance(day); restarted.tick();
+  assert.deepEqual(restarted.room(room.id).sources.map(s => s.id), ['sub']);
+  assert.equal(f.store.history(room.id).length, 3);
+});
+
+test('manual clear releases the final source immediately even when timed cleanup is off', t => {
+  const f = fixture(); t.after(() => f.store.close()); f.add();
+  f.command({ type: 'room.retention', days: 0 });
+  f.command({ type: 'history.mark', ids: f.room().entries.map(e => e.id), watched: true });
+  f.command({ type: 'queue.clear', scope: 'watched' });
+  assert.equal(f.room().sources.length, 0);
+  assert.equal(f.store.load()[0]!.sources.length, 0);
+  assert.equal(f.store.history(f.host.roomId).length, 0);
+});
+
+test('1,024 sources support queue edits and existing packs at capacity', t => {
+  const f = fixture(); t.after(() => f.store.close()); f.add();
+  const room = f.room();
+  for (let i = 1; i < 1023; ++i) {
+    const id = 'src-' + i;
+    room.sources.push({ ...room.sources[0]!, id, identity: id });
+    room.entries.push({ ...room.entries[0]!, id, sourceId: id, mediaId: id, viewingId: randomUUID() });
+  }
+  const add = (id: string, index: number) => f.command({ type: 'queue.add',
+    source: { ...room.sources[0]!, id, identity: id },
+    files: [{ ...f.files[0]!, mediaId: id + index, fileIndex: index }] });
+  const start = performance.now();
+  add('last', 1); add('last', 2);
+  const snapshot = f.engine.snapshot(room.id);
+  const bytes = Buffer.byteLength(JSON.stringify(snapshot));
+  const elapsed = performance.now() - start;
+  t.diagnostic('Two appends and snapshot: ' + Math.round(elapsed) + ' ms, ' + bytes + ' bytes');
+  assert.ok(elapsed < 5000);
+  assert.equal(snapshot.sources.length, 1024);
+  assert.equal(snapshot.sourceLimit, 1024);
+  assert.throws(() => add('overflow', 1), code('SOURCE_LIMIT'));
+  assert.equal(f.store.load()[0]!.sources.length, 1024);
+});

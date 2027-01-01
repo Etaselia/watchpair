@@ -7,6 +7,8 @@
 #include <QAbstractSlider>
 #include <QApplication>
 #include <QClipboard>
+#include <QComboBox>
+#include <QJsonArray>
 #include <QCloseEvent>
 #include <QCryptographicHash>
 #include <QDesktopServices>
@@ -953,6 +955,64 @@ void MainWindow::manageRoom(const QString &key) {
                                  {QStringLiteral("name"), name->text()}});
       });
     });
+    const auto options = snapshot.value(QStringLiteral("retentionOptions")).toArray();
+    if (!options.isEmpty()) {
+      auto *usage = plain({});
+      auto *keep = new QComboBox;
+      keep->setObjectName(QStringLiteral("RoomWatchedRetention"));
+      for (const auto option : options) {
+        const int days = option.toInt();
+        keep->addItem(days == 0 ? tr("Forever (cleanup off)") :
+                      days == 1 ? tr("1 day") : tr("%1 days").arg(days), days);
+      }
+      keep->setCurrentIndex(keep->findData(snapshot.value(QStringLiteral("retentionDays")).toInt()));
+      keep->setEnabled(host);
+      auto *row = new QHBoxLayout;
+      row->addWidget(keep);
+      if (host) {
+        auto *save = new QPushButton(tr("Apply"));
+        row->addWidget(save);
+        save->setEnabled(false);
+        const int initialDays = keep->currentData().toInt();
+        connect(keep, &QComboBox::currentIndexChanged, save, [keep, save, initialDays] {
+          save->setEnabled(keep->currentData().toInt() != initialDays);
+        });
+        connect(save, &QPushButton::clicked, dialog, [this, key, keep, dialog] {
+          const int days = keep->currentData().toInt();
+          if (days == app_.rooms.room(key).value(QStringLiteral("retentionDays")).toInt())
+            return;
+          if (days > 0 && QMessageBox::question(
+                  dialog, tr("Change watched episode cleanup?"),
+                  tr("This applies to everyone, including previously watched episodes. "
+                     "Episodes older than the selected period can leave the queue within a minute. "
+                     "To rewatch them you may need to add their source again. "
+                     "Watched history and downloaded files stay."),
+                  QMessageBox::Cancel | QMessageBox::Yes, QMessageBox::Cancel) != QMessageBox::Yes)
+            return;
+          app_.perform([&] {
+            app_.rooms.command(key, {{QStringLiteral("type"), QStringLiteral("room.retention")},
+                                     {QStringLiteral("days"), days}});
+            dialog->accept();
+          });
+        });
+      }
+      auto *hint = plain(tr("Cleanup removes watched episodes from the room queue and frees unused sources. "
+                            "The current episode, watched history and downloaded files stay."));
+      hint->setWordWrap(true);
+      form->addRow(tr("Sources"), usage);
+      form->addRow(tr("Keep watched episodes"), row);
+      form->addRow(hint);
+      const auto refreshUsage = [this, key, usage] {
+        const auto room = app_.rooms.room(key);
+        usage->setText(tr("%1 of %2 used").arg(room.value(QStringLiteral("sources")).toArray().size())
+                           .arg(room.value(QStringLiteral("sourceLimit")).toInt()));
+      };
+      refreshUsage();
+      connect(&app_.rooms, &RoomClient::queueChanged, dialog, [key, refreshUsage](const QString &changed) {
+        if (changed == key)
+          refreshUsage();
+      });
+    }
     auto *invite = new QLineEdit(app_.rooms.inviteLink(key));
     invite->setReadOnly(true);
     invite->setPlaceholderText(

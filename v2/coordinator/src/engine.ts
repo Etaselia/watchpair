@@ -2,12 +2,13 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto
 import { EventEmitter } from 'node:events';
 import { Store, type Save } from './store.js';
 import {
-  PROTOCOL, LIMITS, DomainError, envelopeSchema, requireThat, coverageSeconds, mergeCoverage, timelinePosition,
+  PROTOCOL, LIMITS, DEFAULT_RETENTION_DAYS, RETENTION_DAYS, DomainError, envelopeSchema, requireThat, coverageSeconds, mergeCoverage, timelinePosition,
   fileSchema, sourceSchema, type Room, type Member, type Entry, type Envelope, type Status, type Live,
   type History, type Change, type FileDescriptor, type Source,
 } from './protocol.js';
 import type { SeriesSave } from './series-state.js';
 
+const DAY = 86_400_000;
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const matches = (value: string, expected: string) => {
   const a = Buffer.from(hash(value), 'hex'), b = Buffer.from(expected, 'hex');
@@ -34,13 +35,20 @@ export class Engine extends EventEmitter {
   private rooms = new Map<string, Room>();
   private key: Buffer;
   private lastCheckpoint = 0;
+  private nextCleanup = 0;
   constructor(readonly store: Store, readonly now: () => number = () => Date.now()) {
     super(); this.key = store.key('capabilities-v2');
     for (const room of store.load()) {
       room.playback = { ...room.playback, paused: true, requested: false, startsAt: null,
         anchor: now(), generation: room.playback.generation + 1, reason: 'Coordinator restarted; join watch to resume' };
       room.reporterId = null; ++room.revision;
-      this.rooms.set(room.id, room); store.save(room, now());
+      // Grant existing rooms a full retention window after upgrade, including across restarts.
+      const legacy = room.retentionDays === undefined;
+      if (legacy) {
+        room.retentionDays = DEFAULT_RETENTION_DAYS;
+        room.retentionStart = Math.trunc(now());
+      }
+      this.rooms.set(room.id, room); store.save(room, now(), { metadata: legacy });
     }
   }
   private secret(...parts: string[]) { return createHmac('sha256', this.key).update(JSON.stringify(parts)).digest('base64url'); }
@@ -160,13 +168,15 @@ export class Engine extends EventEmitter {
 
   private state(room: Room) {
     return { id: room.id, name: room.name, hostId: room.hostId, successorId: room.successorId,
+      retentionDays: room.retentionDays, retentionStart: room.retentionStart,
       inviteVersion: hash(room.inviteHash), recoveryVersion: hash(room.recoveryHash),
       revision: room.revision, queueRevision: room.queueRevision, historyGeneration: room.historyGeneration, playback: room.playback,
       members: room.members.map(m => this.publicMember(m)), reporterId: room.reporterId, serverTime: this.now() };
   }
   snapshot(id: string) {
     const room = this.room(id);
-    return { protocol: PROTOCOL, ...this.state(room), sources: room.sources,
+    return { protocol: PROTOCOL, sourceLimit: LIMITS.sources, retentionOptions: RETENTION_DAYS,
+      ...this.state(room), sources: room.sources,
       entries: room.entries.map(e => this.publicEntry(e)), history: this.store.history(id), historyPageSize: 200 };
   }
   advertise(id: string, memberId: string, address: string, port: number) {
@@ -189,6 +199,7 @@ export class Engine extends EventEmitter {
     const token = this.secret('member', id, retryKey), invite = this.secret('initial-invite', id, retryKey), recovery = this.secret('initial-recovery', id, retryKey);
     const room: Room = {
       id, name, hostId: memberId, successorId: null, inviteHash: hash(invite), recoveryHash: hash(recovery), recoveryRetry: null,
+      retentionDays: DEFAULT_RETENTION_DAYS, retentionStart: 0,
       createdAt: now, revision: 0, queueRevision: 0, historyGeneration: 0, sources: [], entries: [], playback: freshPlayback(now), reporterId: null,
       members: [{ id: memberId, name: memberName, tokenHash: hash(token), publicKey: null, joinHash: retryHash, joinedAt: now, watch: 'idle', live: null }],
     };
@@ -385,6 +396,12 @@ export class Engine extends EventEmitter {
     const plan: Save = { entries: [], history: [] };
     let queueChanged = false;
     switch (c.type) {
+      case 'room.retention':
+        this.host(room, memberId);
+        room.retentionDays = c.days;
+        room.retentionStart = 0; // Explicit choices apply to previously watched episodes too.
+        plan.metadata = true;
+        break;
       case 'room.rename': this.host(room, memberId); room.name = c.name; plan.metadata = true; break;
       case 'member.rename': member.name = c.name; plan.metadata = true; break;
       case 'member.key': member.publicKey = c.publicKey; plan.metadata = true; break;
@@ -435,6 +452,8 @@ export class Engine extends EventEmitter {
           for (const entry of room.entries) if (removed.has(entry.id)) entry.enabled = false;
           if (p.entryId && removed.has(p.entryId)) this.next(room);
           room.entries = room.entries.filter(entry => !removed.has(entry.id));
+          this.pruneSources(room);
+          plan.metadata = true;
           plan.clearHistory = true;
           ++room.historyGeneration;
         }
@@ -586,9 +605,38 @@ export class Engine extends EventEmitter {
     requireThat(live?.connectionId === connectionId, 'CONNECTION_REPLACED', 'A newer connection replaced this device.', 401);
     live.lastSeen = this.now();
   }
+  private pruneSources(room: Room) {
+    const used = new Set(room.entries.map(entry => entry.sourceId));
+    // source.add can publish a subtitle independent of any episode. It can also
+    // be between publication and attachment when the maintenance timer fires.
+    room.sources = room.sources.filter(source => used.has(source.id) ||
+      (source.kind === 'share' && source.assets?.some(asset => asset.kind === 'subtitle')));
+  }
+
+  private cleanup(room: Room, now: number) {
+    const cutoff = now - room.retentionDays * DAY;
+    const entries = room.retentionDays && cutoff >= room.retentionStart
+      ? room.entries.filter(e => e.id === room.playback.entryId || e.watchedAt === null || e.watchedAt > cutoff)
+      : room.entries;
+    // The filter only replaces arrays. Keep the published room intact until SQLite commits.
+    const next = { ...room, entries };
+    this.pruneSources(next);
+    const queue = entries.length !== room.entries.length;
+    const metadata = next.sources.length !== room.sources.length;
+    if (!queue && !metadata) return;
+    ++next.revision;
+    ++next.queueRevision;
+    this.store.save(next, now, { queue, metadata });
+    this.rooms.set(next.id, next);
+    this.notify(next, 'snapshot', this.snapshot(next.id));
+  }
+
   tick() {
     const now = this.now();
+    const cleanupDue = now >= this.nextCleanup;
+    if (cleanupDue) this.nextCleanup = now + 60_000;
     for (const room of this.rooms.values()) {
+      if (cleanupDue) this.cleanup(room, now);
       for (const member of room.members) if (member.live && liveExpired(member.live, now)) this.disconnect(room.id, member.id, member.live.connectionId);
       const currentRoom = this.room(room.id);
       if (!currentRoom.playback.paused && currentRoom.members.some(m => m.watch === 'active' && !this.ready(currentRoom, m, true))) {
